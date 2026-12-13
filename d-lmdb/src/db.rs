@@ -10,12 +10,12 @@ use d_engine::LeaderInfo;
 use d_engine::MembershipSnapshot;
 use d_engine::RaftNodeConfig;
 use d_engine::ScanResult;
-use d_engine::StateMachine;
 
 use crate::Error;
 use crate::Result;
 use crate::config::DLmdbConfig;
 use crate::lock::DataDirLock;
+use crate::state_machine::LmdbReader;
 use crate::state_machine::LmdbStateMachine;
 use crate::storage_engine::LmdbStorageEngine;
 use crate::unix_now_secs;
@@ -37,7 +37,7 @@ type Inner = EmbeddedEngine;
 /// ```
 pub struct DLmdb {
     inner: Inner,
-    state_machine: LmdbStateMachine,
+    reader: LmdbReader,
     _data_dir_lock: DataDirLock,
     max_key_bytes: usize,
     max_value_bytes: usize,
@@ -60,8 +60,8 @@ impl DLmdb {
 
         let storage_engine = Arc::new(LmdbStorageEngine::new(raft_dir)?);
         let state_machine = LmdbStateMachine::new(lmdb_dir, &dlmdb_config).await?;
-        // The engine owns `state_machine`; local reads use this clone of the shared LMDB handles.
-        let sm_ref = state_machine.clone();
+        // The engine owns `state_machine` from here on; local reads go through this reader.
+        let reader = state_machine.reader();
 
         let engine = EmbeddedEngine::start_custom(
             &dlmdb_config.data_dir,
@@ -73,7 +73,7 @@ impl DLmdb {
 
         Ok(Self {
             inner: engine,
-            state_machine: sm_ref,
+            reader,
             _data_dir_lock: data_dir_lock,
             max_key_bytes: dlmdb_config.max_key_bytes,
             max_value_bytes: dlmdb_config.max_value_bytes,
@@ -91,8 +91,8 @@ impl DLmdb {
 
         let storage_engine = Arc::new(LmdbStorageEngine::new(raft_dir)?);
         let state_machine = LmdbStateMachine::new(lmdb_dir, &dlmdb_config).await?;
-        // The engine owns `state_machine`; local reads use this clone of the shared LMDB handles.
-        let sm_ref = state_machine.clone();
+        // The engine owns `state_machine` from here on; local reads go through this reader.
+        let reader = state_machine.reader();
 
         let raft_config = RaftNodeConfig::new()?;
 
@@ -102,7 +102,7 @@ impl DLmdb {
 
         Ok(Self {
             inner: engine,
-            state_machine: sm_ref,
+            reader,
             _data_dir_lock: data_dir_lock,
             max_key_bytes: dlmdb_config.max_key_bytes,
             max_value_bytes: dlmdb_config.max_value_bytes,
@@ -149,7 +149,7 @@ impl DLmdb {
         &self,
         key: &[u8],
     ) -> Result<Option<Bytes>> {
-        let raw = self.state_machine.get(key)?;
+        let raw = self.reader.get(key)?;
         self.decode_and_reap(key, raw)
     }
 
@@ -166,7 +166,7 @@ impl DLmdb {
         match decode_live_value(&raw, unix_now_secs())? {
             DecodedValue::Present(payload) => Ok(Some(payload)),
             DecodedValue::Expired => {
-                self.state_machine.delete_local(key)?;
+                self.reader.delete_local(key)?;
                 Ok(None)
             }
         }
@@ -174,7 +174,7 @@ impl DLmdb {
 
     /// Number of keys. Eventual read — may lag behind the leader.
     pub fn len(&self) -> usize {
-        self.state_machine.len()
+        self.reader.len()
     }
 
     /// Eventual read — may lag behind the leader.
@@ -191,7 +191,7 @@ impl DLmdb {
         &self,
         limit: Option<usize>,
     ) -> Result<ScanResult> {
-        Ok(self.state_machine.scan_all(limit, Some(decode_for_scan))?)
+        Ok(self.reader.scan_all(limit, Some(decode_for_scan))?)
     }
 
     /// Eventual read. Not guaranteed to reflect the latest committed write.
@@ -205,12 +205,9 @@ impl DLmdb {
         after: Option<&[u8]>,
         limit: Option<usize>,
     ) -> Result<ScanResult> {
-        Ok(self.state_machine.scan_prefix_bounded(
-            prefix.as_ref(),
-            after,
-            limit,
-            Some(decode_for_scan),
-        )?)
+        Ok(self
+            .reader
+            .scan_prefix_bounded(prefix.as_ref(), after, limit, Some(decode_for_scan))?)
     }
 
     /// Eventual read. Not guaranteed to reflect the latest committed write.
@@ -223,7 +220,7 @@ impl DLmdb {
         end: impl AsRef<[u8]>,
         limit: Option<usize>,
     ) -> Result<ScanResult> {
-        Ok(self.state_machine.scan_range(
+        Ok(self.reader.scan_range(
             start.as_ref(),
             Some(end.as_ref()),
             limit,
@@ -241,7 +238,7 @@ impl DLmdb {
         end: impl AsRef<[u8]>,
         limit: Option<usize>,
     ) -> Result<ScanResult> {
-        Ok(self.state_machine.scan_range_rev(
+        Ok(self.reader.scan_range_rev(
             start.as_ref(),
             end.as_ref(),
             limit,

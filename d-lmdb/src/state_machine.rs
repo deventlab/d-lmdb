@@ -3,7 +3,6 @@ use std::collections::VecDeque;
 use std::io;
 use std::ops::Bound;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -34,28 +33,20 @@ const DB_META: &str = "meta";
 const META_LAST_APPLIED_INDEX: &str = "last_applied_index";
 const META_LAST_APPLIED_TERM: &str = "last_applied_term";
 
-/// Cheap-to-clone handle over the LMDB state. The engine takes one clone by value; `DLmdb` keeps
-/// another for local reads, which bypass Raft.
+/// Reads the LMDB data directly, without going through d-engine. `DLmdb` keeps one, taken from
+/// the state machine before the engine owns it; a clone opens no new file, it shares the `Env`.
 #[derive(Debug, Clone)]
-pub(crate) struct LmdbStateMachine {
-    shared: Arc<Shared>,
-}
-
-impl std::ops::Deref for LmdbStateMachine {
-    type Target = Shared;
-
-    fn deref(&self) -> &Shared {
-        &self.shared
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct Shared {
-    /// Set by `close()`. Once set, every read and write returns an error.
-    closed: AtomicBool,
+pub(crate) struct LmdbReader {
     env: Env,
     kv_db: Database<LmdbBytes, LmdbBytes>,
     meta_db: Database<heed::types::Str, LmdbBytes>,
+}
+
+#[derive(Debug)]
+pub(crate) struct LmdbStateMachine {
+    reader: LmdbReader,
+    /// Set by `close()`. Once set, every read and write through the engine returns an error.
+    closed: AtomicBool,
 
     last_applied_index: AtomicU64,
     last_applied_term: AtomicU64,
@@ -73,15 +64,6 @@ impl LmdbStateMachine {
             return Err(io::Error::other("state machine stopped"));
         }
         Ok(())
-    }
-
-    /// Number of keys. Local read.
-    pub(crate) fn len(&self) -> usize {
-        let rtxn = match self.env.read_txn() {
-            Ok(t) => t,
-            Err(_) => return 0,
-        };
-        self.kv_db.len(&rtxn).unwrap_or(0) as usize
     }
 
     pub(crate) async fn new(
@@ -117,17 +99,22 @@ impl LmdbStateMachine {
         );
 
         Ok(Self {
-            shared: Arc::new(Shared {
-                closed: AtomicBool::new(false),
+            reader: LmdbReader {
                 env,
                 kv_db,
                 meta_db,
-                last_applied_index: AtomicU64::new(last_applied_index),
-                last_applied_term: AtomicU64::new(last_applied_term),
-                entry_terms: Mutex::new(BTreeMap::new()),
-                map_size: config.map_size_gb,
-            }),
+            },
+            closed: AtomicBool::new(false),
+            last_applied_index: AtomicU64::new(last_applied_index),
+            last_applied_term: AtomicU64::new(last_applied_term),
+            entry_terms: Mutex::new(BTreeMap::new()),
+            map_size: config.map_size_gb,
         })
+    }
+
+    /// A reader on the same LMDB data, for local reads after the engine owns the state machine.
+    pub(crate) fn reader(&self) -> LmdbReader {
+        self.reader.clone()
     }
 
     pub(crate) fn update_last_applied(
@@ -142,15 +129,17 @@ impl LmdbStateMachine {
         &self,
         last_applied: LogId,
     ) -> io::Result<()> {
-        let mut wtxn = self.env.write_txn().map_err(lmdb_err)?;
-        self.meta_db
+        let mut wtxn = self.reader.env.write_txn().map_err(lmdb_err)?;
+        self.reader
+            .meta_db
             .put(
                 &mut wtxn,
                 META_LAST_APPLIED_INDEX,
                 &last_applied.index.to_le_bytes(),
             )
             .map_err(lmdb_err)?;
-        self.meta_db
+        self.reader
+            .meta_db
             .put(
                 &mut wtxn,
                 META_LAST_APPLIED_TERM,
@@ -226,8 +215,56 @@ impl Drop for LmdbStateMachine {
     }
 }
 
-impl LmdbStateMachine {
+impl LmdbReader {
+    /// Number of keys.
+    pub(crate) fn len(&self) -> usize {
+        let rtxn = match self.env.read_txn() {
+            Ok(t) => t,
+            Err(_) => return 0,
+        };
+        self.kv_db.len(&rtxn).unwrap_or(0) as usize
+    }
+
+    /// The position of the last applied entry, read in the same transaction as the data, so a
+    /// scan never reports a position newer or older than the entries it returns.
+    fn revision(
+        &self,
+        rtxn: &heed::RoTxn,
+    ) -> io::Result<u64> {
+        Ok(self
+            .meta_db
+            .get(rtxn, META_LAST_APPLIED_INDEX)
+            .map_err(lmdb_err)?
+            .map(u64_from_bytes)
+            .unwrap_or(0))
+    }
+
+    pub(crate) fn get(
+        &self,
+        key: &[u8],
+    ) -> io::Result<Option<Bytes>> {
+        let rtxn = self.env.read_txn().map_err(lmdb_err)?;
+        let value = self.kv_db.get(&rtxn, key).map_err(lmdb_err)?;
+        Ok(value.map(Bytes::copy_from_slice))
+    }
+
+    /// Reads every key in one transaction, so all values come from the same state.
+    fn get_multi(
+        &self,
+        keys: &[Bytes],
+    ) -> io::Result<Vec<Option<Bytes>>> {
+        let rtxn = self.env.read_txn().map_err(lmdb_err)?;
+        keys.iter()
+            .map(|k| {
+                let value = self.kv_db.get(&rtxn, k).map_err(lmdb_err)?;
+                Ok(value.map(Bytes::copy_from_slice))
+            })
+            .collect()
+    }
+
     /// Physically remove `key` from local LMDB storage. Does NOT go through Raft.
+    ///
+    /// The one write on the reader, kept until #16 removes this local delete.
     ///
     /// Safe without consensus: whether a key is expired is decided by `expires_at`,
     /// which is already Raft-replicated and identical on every node. Physically
@@ -251,12 +288,12 @@ impl LmdbStateMachine {
     /// before touching `kv_db` — this is the single place that constructs the
     /// "matched nothing" result, so no call site duplicates the ScanResult shape.
     /// `scan_all` is exempt: it never constructs a start key at all (`Bound::Unbounded`).
-    fn empty_key_guard(&self) -> ScanResult {
-        let revision = self.last_applied_index.load(Ordering::SeqCst);
-        ScanResult {
+    fn empty_key_guard(&self) -> io::Result<ScanResult> {
+        let rtxn = self.env.read_txn().map_err(lmdb_err)?;
+        Ok(ScanResult {
             entries: vec![],
-            revision,
-        }
+            revision: self.revision(&rtxn)?,
+        })
     }
 
     /// Single point of contact with `kv_db.range()` for every forward scan variant.
@@ -280,9 +317,8 @@ impl LmdbStateMachine {
     where
         F: Fn(&[u8]) -> Option<Vec<u8>>,
     {
-        self.ensure_serving()?;
         let rtxn = self.env.read_txn().map_err(lmdb_err)?;
-        let revision = self.last_applied_index.load(Ordering::SeqCst);
+        let revision = self.revision(&rtxn)?;
         let cap = limit.unwrap_or(usize::MAX);
         let mut entries = Vec::new();
 
@@ -326,7 +362,7 @@ impl LmdbStateMachine {
         F: Fn(&[u8]) -> Option<Vec<u8>>,
     {
         if start.is_empty() {
-            return Ok(self.empty_key_guard());
+            return self.empty_key_guard();
         }
 
         self.scan_range_core(Bound::Included(start), end, limit, filter)
@@ -356,7 +392,7 @@ impl LmdbStateMachine {
         F: Fn(&[u8]) -> Option<Vec<u8>>,
     {
         if prefix.is_empty() {
-            return Ok(self.empty_key_guard());
+            return self.empty_key_guard();
         }
 
         let end = next_prefix(prefix);
@@ -382,11 +418,11 @@ impl LmdbStateMachine {
         F: Fn(&[u8]) -> Option<Vec<u8>>,
     {
         if start.is_empty() {
-            return Ok(self.empty_key_guard());
+            return self.empty_key_guard();
         }
 
         let rtxn = self.env.read_txn().map_err(lmdb_err)?;
-        let revision = self.last_applied_index.load(Ordering::SeqCst);
+        let revision = self.revision(&rtxn)?;
         let cap = limit.unwrap_or(usize::MAX);
 
         let range = (Bound::Included(start), Bound::Excluded(end));
@@ -421,7 +457,7 @@ impl StateMachine for LmdbStateMachine {
         // Data and the applied position are committed together by each apply_chunk; writing the
         // position again here is harmless, then force the OS to flush everything.
         self.persist_last_applied(self.last_applied())?;
-        self.env.force_sync().map_err(io::Error::other)
+        self.reader.env.force_sync().map_err(io::Error::other)
     }
 
     fn get(
@@ -429,11 +465,7 @@ impl StateMachine for LmdbStateMachine {
         key_buffer: &[u8],
     ) -> io::Result<Option<Bytes>> {
         self.ensure_serving()?;
-        let rtxn = self.env.read_txn().map_err(io::Error::other)?;
-        let Some(raw_bytes) = self.kv_db.get(&rtxn, key_buffer).map_err(io::Error::other)? else {
-            return Ok(None);
-        };
-        Ok(Some(Bytes::copy_from_slice(raw_bytes)))
+        self.reader.get(key_buffer)
     }
 
     fn get_multi(
@@ -441,14 +473,7 @@ impl StateMachine for LmdbStateMachine {
         keys: &[Bytes],
     ) -> io::Result<Vec<Option<Bytes>>> {
         self.ensure_serving()?;
-        // One read transaction for all keys, so every value comes from the same state.
-        let rtxn = self.env.read_txn().map_err(io::Error::other)?;
-        keys.iter()
-            .map(|k| {
-                let value = self.kv_db.get(&rtxn, k).map_err(io::Error::other)?;
-                Ok(value.map(Bytes::copy_from_slice))
-            })
-            .collect()
+        self.reader.get_multi(keys)
     }
 
     async fn apply_chunk(
@@ -456,20 +481,21 @@ impl StateMachine for LmdbStateMachine {
         chunk: &[ApplyEntry],
     ) -> io::Result<Vec<ApplyResult>> {
         self.ensure_serving()?;
-        let mut wtxn = self.env.write_txn().map_err(io::Error::other)?;
+        let mut wtxn = self.reader.env.write_txn().map_err(io::Error::other)?;
         let mut results = Vec::with_capacity(chunk.len());
         let mut highest: Option<LogId> = None;
 
         for entry in chunk {
             let result = match &entry.command {
                 Command::Insert { key, value } => {
-                    self.kv_db
+                    self.reader
+                        .kv_db
                         .put(&mut wtxn, key.as_ref(), value.as_ref())
                         .map_err(io::Error::other)?;
                     ApplyResult::success(entry.index)
                 }
                 Command::Delete { key } => {
-                    self.kv_db.delete(&mut wtxn, key.as_ref()).map_err(io::Error::other)?;
+                    self.reader.kv_db.delete(&mut wtxn, key.as_ref()).map_err(io::Error::other)?;
                     ApplyResult::success(entry.index)
                 }
                 Command::CompareAndSwap {
@@ -477,14 +503,16 @@ impl StateMachine for LmdbStateMachine {
                     expected,
                     value,
                 } => {
-                    let current = self.kv_db.get(&wtxn, key.as_ref()).map_err(io::Error::other)?;
+                    let current =
+                        self.reader.kv_db.get(&wtxn, key.as_ref()).map_err(io::Error::other)?;
                     let matches = match (current, expected) {
                         (None, None) => true,
                         (Some(c), Some(e)) => c == e.as_ref(),
                         _ => false,
                     };
                     if matches {
-                        self.kv_db
+                        self.reader
+                            .kv_db
                             .put(&mut wtxn, key.as_ref(), value.as_ref())
                             .map_err(io::Error::other)?;
                         ApplyResult::success(entry.index)
@@ -496,12 +524,14 @@ impl StateMachine for LmdbStateMachine {
                     for op in ops {
                         match op {
                             d_engine::BatchOp::Insert { key, value } => {
-                                self.kv_db
+                                self.reader
+                                    .kv_db
                                     .put(&mut wtxn, key.as_ref(), value.as_ref())
                                     .map_err(io::Error::other)?;
                             }
                             d_engine::BatchOp::Delete { key } => {
-                                self.kv_db
+                                self.reader
+                                    .kv_db
                                     .delete(&mut wtxn, key.as_ref())
                                     .map_err(io::Error::other)?;
                             }
@@ -529,14 +559,16 @@ impl StateMachine for LmdbStateMachine {
         // The position is committed in the same transaction as the data, so after a crash it is
         // exactly the last entry whose effects are in the database.
         if let Some(log_id) = highest {
-            self.meta_db
+            self.reader
+                .meta_db
                 .put(
                     &mut wtxn,
                     META_LAST_APPLIED_INDEX,
                     &log_id.index.to_le_bytes(),
                 )
                 .map_err(io::Error::other)?;
-            self.meta_db
+            self.reader
+                .meta_db
                 .put(
                     &mut wtxn,
                     META_LAST_APPLIED_TERM,
@@ -567,9 +599,9 @@ impl StateMachine for LmdbStateMachine {
         snapshot_path: std::path::PathBuf,
     ) -> io::Result<()> {
         let result = tokio::task::spawn_blocking({
-            let env = self.env.clone();
-            let kv_db = self.kv_db;
-            let meta_db = self.meta_db;
+            let env = self.reader.env.clone();
+            let kv_db = self.reader.kv_db;
+            let meta_db = self.reader.meta_db;
             let map_size = self.map_size;
             let metadata = metadata.clone();
             move || Self::restore_blocking(env, kv_db, meta_db, map_size, metadata, snapshot_path)
@@ -600,7 +632,7 @@ impl StateMachine for LmdbStateMachine {
         let position = self.last_applied();
         tokio::fs::create_dir_all(&new_snapshot_dir).await?;
 
-        let env = self.env.clone();
+        let env = self.reader.env.clone();
         let snapshot_file = new_snapshot_dir.join("data.mdb");
         tokio::task::spawn_blocking(move || {
             env.copy_to_file(&snapshot_file, CompactionOption::Enabled)
@@ -620,7 +652,9 @@ impl StateMachine for LmdbStateMachine {
     ) -> io::Result<ScanResult> {
         // No filter: this is the generic StateMachine trait method that the
         // conformance test suite calls directly — must stay byte-transparent.
-        self.scan_prefix_bounded(prefix, None, None, None::<fn(&[u8]) -> Option<Vec<u8>>>)
+        self.ensure_serving()?;
+        self.reader
+            .scan_prefix_bounded(prefix, None, None, None::<fn(&[u8]) -> Option<Vec<u8>>>)
     }
 }
 

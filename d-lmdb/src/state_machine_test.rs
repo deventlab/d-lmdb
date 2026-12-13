@@ -185,7 +185,7 @@ async fn test_delete_local_removes_key() {
     sm.apply_chunk(&[insert_entry(1, b"k1", b"v1".to_vec())]).await.unwrap();
     assert_eq!(sm.get(b"k1").unwrap(), Some(Bytes::from_static(b"v1")));
 
-    sm.delete_local(b"k1").unwrap();
+    sm.reader().delete_local(b"k1").unwrap();
 
     assert_eq!(sm.get(b"k1").unwrap(), None);
 }
@@ -208,7 +208,7 @@ async fn test_scan_all_without_filter_returns_values_verbatim() {
     let (sm, _tmp) = make_sm().await;
     sm.apply_chunk(&[insert_entry(1, b"k1", vec![0x00, 0x41])]).await.unwrap();
 
-    let scan = sm.scan_all(None, None::<fn(&[u8]) -> Option<Vec<u8>>>).unwrap();
+    let scan = sm.reader().scan_all(None, None::<fn(&[u8]) -> Option<Vec<u8>>>).unwrap();
     assert_eq!(scan.entries.len(), 1);
     assert_eq!(scan.entries[0].1, Bytes::from(vec![0x00, 0x41]));
 }
@@ -223,7 +223,7 @@ async fn test_scan_all_with_filter_excludes_and_transforms() {
     .await
     .unwrap();
 
-    let scan = sm.scan_all(None, Some(only_long_values)).unwrap();
+    let scan = sm.reader().scan_all(None, Some(only_long_values)).unwrap();
     let keys: Vec<&[u8]> = scan.entries.iter().map(|(k, _)| k.as_ref()).collect();
     assert_eq!(keys, vec![b"long".as_ref()]);
 }
@@ -242,7 +242,7 @@ async fn test_scan_all_with_filter_respects_limit_exactly() {
     .await
     .unwrap();
 
-    let scan = sm.scan_all(Some(2), Some(only_long_values)).unwrap();
+    let scan = sm.reader().scan_all(Some(2), Some(only_long_values)).unwrap();
     let keys: Vec<&[u8]> = scan.entries.iter().map(|(k, _)| k.as_ref()).collect();
     assert_eq!(keys, vec![b"k2".as_ref(), b"k4".as_ref()]);
 }
@@ -259,6 +259,7 @@ async fn test_scan_prefix_returns_empty_for_empty_prefix() {
     sm.apply_chunk(&[insert_entry(1, b"user:1", b"alice".to_vec())]).await.unwrap();
 
     let scan = sm
+        .reader()
         .scan_prefix_bounded(b"", None, None, None::<fn(&[u8]) -> Option<Vec<u8>>>)
         .unwrap();
     assert_eq!(scan.entries.len(), 0);
@@ -276,6 +277,7 @@ async fn test_scan_prefix_returns_matching_keys() {
     .unwrap();
 
     let scan = sm
+        .reader()
         .scan_prefix_bounded(b"user:", None, None, None::<fn(&[u8]) -> Option<Vec<u8>>>)
         .unwrap();
     let keys: Vec<&[u8]> = scan.entries.iter().map(|(k, _)| k.as_ref()).collect();
@@ -294,6 +296,7 @@ async fn test_scan_range_rev_returns_empty_for_empty_start() {
     sm.apply_chunk(&[insert_entry(1, b"a", b"1".to_vec())]).await.unwrap();
 
     let scan = sm
+        .reader()
         .scan_range_rev(b"", b"z", None, None::<fn(&[u8]) -> Option<Vec<u8>>>)
         .unwrap();
     assert_eq!(scan.entries.len(), 0);
@@ -311,6 +314,7 @@ async fn test_scan_range_rev_returns_keys_in_descending_order() {
     .unwrap();
 
     let scan = sm
+        .reader()
         .scan_range_rev(
             b"log:",
             b"log:~",
@@ -337,6 +341,7 @@ async fn test_scan_range_rev_respects_limit() {
     .unwrap();
 
     let scan = sm
+        .reader()
         .scan_range_rev(
             b"log:",
             b"log:~",
