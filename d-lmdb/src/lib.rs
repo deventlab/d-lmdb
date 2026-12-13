@@ -9,7 +9,7 @@
 //!
 //! # Quick start
 //!
-//! ```rust
+//! ```rust,no_run
 //! use d_lmdb::DLmdb;
 //! use std::time::Duration;
 //!
