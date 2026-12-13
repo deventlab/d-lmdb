@@ -8,6 +8,7 @@ use d_engine::Error as EngineError;
 use d_engine::StateMachine;
 use d_engine::state_machine_test::StateMachineBuilder;
 use d_engine::state_machine_test::StateMachineTestSuite;
+use d_engine::state_machine_test::copy_storage_dir;
 use tempfile::TempDir;
 
 use crate::config::DLmdbConfig;
@@ -15,23 +16,50 @@ use crate::state_machine::LmdbStateMachine;
 
 struct LmdbStateMachineBuilder {
     temp_dir: TempDir,
+    // How many times `build()` ran: every build gets its own directory.
+    builds: std::sync::atomic::AtomicUsize,
 }
 
 impl LmdbStateMachineBuilder {
     fn new() -> Self {
         Self {
             temp_dir: TempDir::new().expect("temp dir"),
+            builds: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// The directory the last `build()` used.
+    fn current_dir(&self) -> std::path::PathBuf {
+        let n = self.builds.load(std::sync::atomic::Ordering::SeqCst);
+        self.temp_dir.path().join(format!("lmdb_{n}"))
+    }
+
+    async fn open_current(&self) -> Result<Arc<dyn StateMachine>, EngineError> {
+        let config = DLmdbConfig::new(self.temp_dir.path());
+        Ok(Arc::new(
+            LmdbStateMachine::new(self.current_dir().join("lmdb_sm"), &config).await?,
+        ))
     }
 }
 
 #[async_trait]
 impl StateMachineBuilder for LmdbStateMachineBuilder {
     async fn build(&self) -> Result<Arc<dyn StateMachine>, EngineError> {
-        let path = self.temp_dir.path().join("lmdb_sm");
-        let config = DLmdbConfig::new(self.temp_dir.path());
-        let sm = LmdbStateMachine::new(path, &config).await?;
-        Ok(Arc::new(sm))
+        self.builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.open_current().await
+    }
+
+    async fn reopen(&self) -> Result<Arc<dyn StateMachine>, EngineError> {
+        self.open_current().await
+    }
+
+    async fn build_from_crash_image(&self) -> Result<Option<Arc<dyn StateMachine>>, EngineError> {
+        let image = TempDir::new().expect("temp dir").keep();
+        copy_storage_dir(&self.current_dir().join("lmdb_sm"), &image.join("lmdb_sm"))
+            .map_err(|e| EngineError::Fatal(e.to_string()))?;
+        let config = DLmdbConfig::new(&image);
+        let sm = LmdbStateMachine::new(image.join("lmdb_sm"), &config).await?;
+        Ok(Some(Arc::new(sm)))
     }
 
     async fn cleanup(&self) -> Result<(), EngineError> {
@@ -73,7 +101,6 @@ fn insert_entry(
         command: Command::Insert {
             key: Bytes::copy_from_slice(key),
             value: Bytes::from(encoded_value),
-            ttl_secs: None,
         },
     }
 }

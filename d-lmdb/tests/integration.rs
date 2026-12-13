@@ -2,8 +2,19 @@ use std::time::Duration;
 
 use d_lmdb::DLmdb;
 
+/// Opens a single node that listens on a free port, so tests can run side by side
+/// and next to anything else on this machine.
 async fn open_single_node(dir: &std::path::Path) -> d_lmdb::Result<DLmdb> {
-    let db = DLmdb::open(dir).await?;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let config_path = dir.join("d-lmdb.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[cluster]\nnode_id = 1\nlisten_address = \"127.0.0.1:{port}\"\n\n[lmdb]\ndata_dir = {:?}\n",
+            dir.join("data")
+        ),
+    )?;
+    let db = DLmdb::open_from_file(&config_path).await?;
     db.wait_ready(Duration::from_secs(10)).await?;
     Ok(db)
 }
