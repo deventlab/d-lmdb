@@ -20,6 +20,7 @@ use d_engine::server_storage::SnapshotMetadata;
 use heed::CompactionOption;
 use heed::Database;
 use heed::Env;
+use heed::EnvFlags;
 use heed::EnvOpenOptions;
 use heed::types::Bytes as LmdbBytes;
 use tracing::error;
@@ -153,6 +154,44 @@ impl LmdbStateMachine {
 }
 
 impl LmdbStateMachine {
+    /// Reads the applied position stored in a copied database. The copy is opened read-only and
+    /// without a lock file, so the snapshot directory gains no `lock.mdb`, and it is closed
+    /// before returning, so installing from the same directory later can open it again.
+    fn read_snapshot_position(
+        snapshot_dir: &std::path::Path,
+        map_size: usize,
+    ) -> io::Result<LogId> {
+        let snap_env = unsafe {
+            EnvOpenOptions::new()
+                .map_size(map_size)
+                .max_dbs(3)
+                .flags(EnvFlags::READ_ONLY | EnvFlags::NO_LOCK)
+                .open(snapshot_dir)
+                .map_err(io::Error::other)?
+        };
+        let position = {
+            let rtxn = snap_env.read_txn().map_err(io::Error::other)?;
+            let meta_db: Database<heed::types::Str, LmdbBytes> = snap_env
+                .open_database(&rtxn, Some(DB_META))
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::other("snapshot missing meta database"))?;
+            let read = |key| -> io::Result<u64> {
+                Ok(meta_db
+                    .get(&rtxn, key)
+                    .map_err(io::Error::other)?
+                    .map(u64_from_bytes)
+                    .unwrap_or(0))
+            };
+            LogId {
+                index: read(META_LAST_APPLIED_INDEX)?,
+                term: read(META_LAST_APPLIED_TERM)?,
+            }
+        };
+        // heed keeps every opened env in a global registry, so dropping it does not close it.
+        snap_env.prepare_for_closing().wait();
+        Ok(position)
+    }
+
     // All blocking LMDB I/O for snapshot restore runs on tokio's blocking thread pool.
     // Takes owned/copied handles so it can be moved into spawn_blocking without borrowing self.
     fn restore_blocking(
@@ -625,19 +664,17 @@ impl StateMachine for LmdbStateMachine {
         &self,
         new_snapshot_dir: std::path::PathBuf,
     ) -> io::Result<LogId> {
-        // Known limit: the position is read from memory before the copy, not from the copied
-        // data. It stays at or behind the data, but it is not tied to the copy's read
-        // transaction. The copy's own `meta_db` holds the position committed with the data, so
-        // reading it from the copied file would make the two exactly consistent.
-        let position = self.last_applied();
         tokio::fs::create_dir_all(&new_snapshot_dir).await?;
 
         let env = self.reader.env.clone();
-        let snapshot_file = new_snapshot_dir.join("data.mdb");
-        tokio::task::spawn_blocking(move || {
-            env.copy_to_file(&snapshot_file, CompactionOption::Enabled)
-                .map(|_| ())
-                .map_err(io::Error::other)
+        let map_size = self.map_size;
+        let snapshot_dir = new_snapshot_dir.clone();
+        // `apply_chunk` keeps running during the copy, so the position is read from the copy
+        // itself: it was committed in the same transaction as the data the copy holds.
+        let position = tokio::task::spawn_blocking(move || {
+            env.copy_to_file(snapshot_dir.join("data.mdb"), CompactionOption::Enabled)
+                .map_err(io::Error::other)?;
+            Self::read_snapshot_position(&snapshot_dir, map_size)
         })
         .await
         .map_err(io::Error::other)??;

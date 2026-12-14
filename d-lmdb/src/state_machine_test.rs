@@ -352,3 +352,76 @@ async fn test_scan_range_rev_respects_limit() {
     let keys: Vec<&[u8]> = scan.entries.iter().map(|(k, _)| k.as_ref()).collect();
     assert_eq!(keys, vec![b"log:3".as_ref(), b"log:2".as_ref()]);
 }
+
+/// A snapshot exported while entries keep being applied must report exactly the position of the
+/// data it contains.
+///
+/// Entry `n` sets `orders` to `n`, so the value of `orders` in the snapshot is the entry the
+/// exported data has reached. A position behind the data makes the installing node replay
+/// entries the data already contains, which changes the result of a compare-and-swap; a
+/// position ahead of it skips entries for good. d-engine's suite only rejects the second case
+/// at `77e706c1`; this test covers both until the suite checks `position == data` (PR #18).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_generate_snapshot_data_during_apply_returns_position_of_exported_data() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use d_engine::server_storage::SnapshotMetadata;
+
+    for attempt in 0..20 {
+        let (sm, tmp) = make_sm().await;
+        let sm = Arc::new(sm);
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (sm, stop) = (sm.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut n = 1u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let entry = insert_entry(n, b"orders", n.to_string().into_bytes());
+                    sm.apply_chunk(&[entry]).await.expect("apply");
+                    n += 1;
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let snapshot_dir = tmp.path().join("snapshot");
+        let exported = sm
+            .generate_snapshot_data(snapshot_dir.clone())
+            .await
+            .expect("generate snapshot");
+        stop.store(true, Ordering::Relaxed);
+        writer.await.expect("the writer must not panic");
+
+        // Install the snapshot on an empty node to read the data it carries.
+        let target_tmp = TempDir::new().expect("temp dir");
+        let config = DLmdbConfig::new(target_tmp.path());
+        let target = LmdbStateMachine::new(target_tmp.path().join("lmdb"), &config)
+            .await
+            .expect("create target state machine");
+        let metadata = SnapshotMetadata {
+            last_included: Some(exported),
+            checksum: Bytes::from(vec![0; 32]),
+        };
+        target
+            .apply_snapshot_from_file(&metadata, snapshot_dir)
+            .await
+            .expect("install snapshot");
+        let data: u64 = target
+            .get(b"orders")
+            .expect("read orders")
+            .map(|v| String::from_utf8_lossy(&v).parse().expect("a number"))
+            .unwrap_or(0);
+
+        println!(
+            "attempt {attempt}: exported position {}, data {data}",
+            exported.index
+        );
+        assert_eq!(
+            exported.index, data,
+            "attempt {attempt}: the snapshot says it holds entries up to {}, but its data reaches {data}",
+            exported.index
+        );
+    }
+}
