@@ -122,7 +122,7 @@ impl From<d_lmdb::Error> for HttpError {
                 ..
             }) => Self::plain(StatusCode::BAD_REQUEST, message),
 
-            // A timed-out write may or may not have been applied; the client retries it.
+            // A timed-out write may or may not have been applied: the client checks before retrying it.
             d_lmdb::Error::Client(ClientApiError::Network {
                 code: ErrorCode::NotLeader | ErrorCode::ConnectionTimeout,
                 message,
