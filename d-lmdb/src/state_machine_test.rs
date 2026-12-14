@@ -426,3 +426,40 @@ async fn test_generate_snapshot_data_during_apply_returns_position_of_exported_d
         );
     }
 }
+
+/// Installing a snapshot must close the LMDB env it opened on the snapshot directory (#20).
+///
+/// heed keeps every opened env in a process-wide registry, so dropping the handle does not close
+/// it. An env left open holds the snapshot's file and memory map until the process exits, even
+/// after d-engine deletes the directory, so every install leaks one.
+#[tokio::test]
+async fn test_apply_snapshot_from_file_closes_snapshot_env() {
+    use d_engine::server_storage::SnapshotMetadata;
+
+    let (source, source_tmp) = make_sm().await;
+    source
+        .apply_chunk(&[insert_entry(1, b"k", b"v".to_vec())])
+        .await
+        .expect("apply");
+    let snapshot_dir = source_tmp.path().join("snapshot");
+    let exported = source
+        .generate_snapshot_data(snapshot_dir.clone())
+        .await
+        .expect("generate snapshot");
+
+    let (target, _target_tmp) = make_sm().await;
+    let metadata = SnapshotMetadata {
+        last_included: Some(exported),
+        checksum: Bytes::from(vec![0; 32]),
+    };
+    target
+        .apply_snapshot_from_file(&metadata, snapshot_dir.clone())
+        .await
+        .expect("install snapshot");
+
+    let canonical = snapshot_dir.canonicalize().expect("snapshot dir exists");
+    assert!(
+        heed::env_closing_event(&canonical).is_none(),
+        "the snapshot env at {canonical:?} is still open after the install"
+    );
+}

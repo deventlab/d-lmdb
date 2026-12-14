@@ -154,13 +154,15 @@ impl LmdbStateMachine {
 }
 
 impl LmdbStateMachine {
-    /// Reads the applied position stored in a copied database. The copy is opened read-only and
-    /// without a lock file, so the snapshot directory gains no `lock.mdb`, and it is closed
-    /// before returning, so installing from the same directory later can open it again.
-    fn read_snapshot_position(
+    /// Opens a snapshot directory read-only and without a lock file, runs `f`, and closes the env
+    /// on every path. heed keeps every opened env in a process-wide registry, so dropping the
+    /// handle does not close it: the file and its memory map would stay open until the process
+    /// exits, even after the directory is deleted (#20).
+    fn with_snapshot_env<T>(
         snapshot_dir: &std::path::Path,
         map_size: usize,
-    ) -> io::Result<LogId> {
+        f: impl FnOnce(&Env) -> io::Result<T>,
+    ) -> io::Result<T> {
         let snap_env = unsafe {
             EnvOpenOptions::new()
                 .map_size(map_size)
@@ -169,7 +171,17 @@ impl LmdbStateMachine {
                 .open(snapshot_dir)
                 .map_err(io::Error::other)?
         };
-        let position = {
+        let result = f(&snap_env);
+        snap_env.prepare_for_closing().wait();
+        result
+    }
+
+    /// Reads the applied position stored in a copied database.
+    fn read_snapshot_position(
+        snapshot_dir: &std::path::Path,
+        map_size: usize,
+    ) -> io::Result<LogId> {
+        Self::with_snapshot_env(snapshot_dir, map_size, |snap_env| {
             let rtxn = snap_env.read_txn().map_err(io::Error::other)?;
             let meta_db: Database<heed::types::Str, LmdbBytes> = snap_env
                 .open_database(&rtxn, Some(DB_META))
@@ -182,14 +194,11 @@ impl LmdbStateMachine {
                     .map(u64_from_bytes)
                     .unwrap_or(0))
             };
-            LogId {
+            Ok(LogId {
                 index: read(META_LAST_APPLIED_INDEX)?,
                 term: read(META_LAST_APPLIED_TERM)?,
-            }
-        };
-        // heed keeps every opened env in a global registry, so dropping it does not close it.
-        snap_env.prepare_for_closing().wait();
-        Ok(position)
+            })
+        })
     }
 
     // All blocking LMDB I/O for snapshot restore runs on tokio's blocking thread pool.
@@ -202,44 +211,38 @@ impl LmdbStateMachine {
         metadata: SnapshotMetadata,
         snapshot_path: std::path::PathBuf,
     ) -> io::Result<()> {
-        let snap_env = unsafe {
-            EnvOpenOptions::new()
-                .map_size(map_size)
-                .max_dbs(3)
-                .open(&snapshot_path)
+        Self::with_snapshot_env(&snapshot_path, map_size, |snap_env| {
+            let snap_rtxn = snap_env.read_txn().map_err(io::Error::other)?;
+            let snap_kv: Database<LmdbBytes, LmdbBytes> = snap_env
+                .open_database(&snap_rtxn, Some(DB_KV))
                 .map_err(io::Error::other)?
-        };
+                .ok_or_else(|| io::Error::other("snapshot missing kv database"))?;
 
-        let snap_rtxn = snap_env.read_txn().map_err(io::Error::other)?;
-        let snap_kv: Database<LmdbBytes, LmdbBytes> = snap_env
-            .open_database(&snap_rtxn, Some(DB_KV))
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("snapshot missing kv database"))?;
+            // Clear current KV and copy from snapshot in a single write txn.
+            let mut wtxn = env.write_txn().map_err(io::Error::other)?;
+            kv_db.clear(&mut wtxn).map_err(io::Error::other)?;
 
-        // Clear current KV and copy from snapshot in a single write txn.
-        let mut wtxn = env.write_txn().map_err(io::Error::other)?;
-        kv_db.clear(&mut wtxn).map_err(io::Error::other)?;
+            for item in snap_kv.iter(&snap_rtxn).map_err(io::Error::other)? {
+                let (k, v) = item.map_err(io::Error::other)?;
+                kv_db.put(&mut wtxn, k, v).map_err(io::Error::other)?;
+            }
 
-        for item in snap_kv.iter(&snap_rtxn).map_err(io::Error::other)? {
-            let (k, v) = item.map_err(io::Error::other)?;
-            kv_db.put(&mut wtxn, k, v).map_err(io::Error::other)?;
-        }
+            // Persist last_applied inside the same write txn — atomic with the data restore.
+            if let Some(last) = metadata.last_included {
+                meta_db
+                    .put(
+                        &mut wtxn,
+                        META_LAST_APPLIED_INDEX,
+                        &last.index.to_le_bytes(),
+                    )
+                    .map_err(io::Error::other)?;
+                meta_db
+                    .put(&mut wtxn, META_LAST_APPLIED_TERM, &last.term.to_le_bytes())
+                    .map_err(io::Error::other)?;
+            }
 
-        // Persist last_applied inside the same write txn — atomic with the data restore.
-        if let Some(last) = metadata.last_included {
-            meta_db
-                .put(
-                    &mut wtxn,
-                    META_LAST_APPLIED_INDEX,
-                    &last.index.to_le_bytes(),
-                )
-                .map_err(io::Error::other)?;
-            meta_db
-                .put(&mut wtxn, META_LAST_APPLIED_TERM, &last.term.to_le_bytes())
-                .map_err(io::Error::other)?;
-        }
-
-        wtxn.commit().map_err(io::Error::other)?;
+            wtxn.commit().map_err(io::Error::other)
+        })?;
         info!(?snapshot_path, "Snapshot applied");
         Ok(())
     }
