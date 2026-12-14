@@ -10,7 +10,7 @@ async fn open_single_node(dir: &std::path::Path) -> d_lmdb::Result<DLmdb> {
     std::fs::write(
         &config_path,
         format!(
-            "[cluster]\nnode_id = 1\nlisten_address = \"127.0.0.1:{port}\"\n\n[lmdb]\ndata_dir = {:?}\n",
+            "[cluster]\nnode_id = 1\nlisten_address = \"127.0.0.1:{port}\"\n\n[lmdb]\ndata_dir = {:?}\n\n[raft]\ngeneral_raft_timeout_duration_in_ms = 1000\n",
             dir.join("data")
         ),
     )?;

@@ -15,3 +15,8 @@ map_size_gb = 1
 
 [http]
 listen_address = "0.0.0.0:8080"
+
+[raft]
+# How long a client waits for a write to commit. d-engine's 50 ms default is too short
+# when three nodes share one machine (#23).
+general_raft_timeout_duration_in_ms = 1000

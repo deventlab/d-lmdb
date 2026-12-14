@@ -3,7 +3,7 @@
 //! | Status | Trigger |
 //! |---|---|
 //! | 400 | `KeyTooLarge` / `ValueTooLarge` / `Business{InvalidRequest}` |
-//! | 503 | `Network{NotLeader}` (+ `leader_hint`, `Retry-After`) / `Business{ClusterUnavailable\|ProposeFailed\|RetryRequired\|TermOutdated}` |
+//! | 503 | `Network{NotLeader\|ConnectionTimeout}` (+ `leader_hint`, `Retry-After`) / `Business{ClusterUnavailable\|ProposeFailed\|RetryRequired\|TermOutdated}` |
 //! | 500 | everything else — generic message by responsibility layer + `trace_id` |
 //!
 //! 409/429 are designed but **not implemented**: `StaleOperation`/`RateLimited` have
@@ -122,8 +122,9 @@ impl From<d_lmdb::Error> for HttpError {
                 ..
             }) => Self::plain(StatusCode::BAD_REQUEST, message),
 
+            // A timed-out write may or may not have been applied; the client retries it.
             d_lmdb::Error::Client(ClientApiError::Network {
-                code: ErrorCode::NotLeader,
+                code: ErrorCode::NotLeader | ErrorCode::ConnectionTimeout,
                 message,
                 retry_after_ms,
                 leader_hint,

@@ -96,7 +96,7 @@ Every non-2xx response is JSON: `{"error":"...","leader_hint":{...},"trace_id":"
 rejections are normalized into the same shape.
 
 - `400` = client error
-- `503` = not leader / cluster unavailable, retry
+- `503` = not leader / cluster unavailable / write timed out, retry
 - `500` = server error; check `trace_id` in logs
 
 ## Config (`config.toml`, see `config.example.toml`)

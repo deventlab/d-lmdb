@@ -63,7 +63,7 @@ async fn setup() -> (TempDir, Router) {
     std::fs::write(
         &config_path,
         format!(
-            "[cluster]\nnode_id = 1\nlisten_address = \"127.0.0.1:{port}\"\n\n[lmdb]\ndata_dir = {:?}\n",
+            "[cluster]\nnode_id = 1\nlisten_address = \"127.0.0.1:{port}\"\n\n[lmdb]\ndata_dir = {:?}\n\n[raft]\ngeneral_raft_timeout_duration_in_ms = 1000\n",
             tmp.path().join("data")
         ),
     )
@@ -84,7 +84,17 @@ async fn put(
         .uri(format!("/kv/{key}"))
         .body(Body::from(value.to_string()))
         .unwrap();
-    app.clone().oneshot(req).await.unwrap().status()
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    // Fail here, not at a later GET that would only show 404 (#23).
+    if status != StatusCode::NO_CONTENT {
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        panic!(
+            "PUT {key} returned {status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    status
 }
 
 async fn get(
