@@ -51,10 +51,24 @@ fn test_unknown_level_is_rejected() {
 
 // ── Handler tests (real DLmdb in temp dir) ───────────────────────────────────
 
-/// Single-node DLmdb + router, ready for test requests.
+/// Single-node DLmdb + router, ready for test requests. The node listens on a free port,
+/// so tests can run side by side and next to anything else on this machine.
 async fn setup() -> (TempDir, Router) {
     let tmp = TempDir::new().expect("temp dir");
-    let db = DLmdb::open(tmp.path()).await.expect("open db");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("free port")
+        .port();
+    let config_path = tmp.path().join("d-lmdb.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[cluster]\nnode_id = 1\nlisten_address = \"127.0.0.1:{port}\"\n\n[lmdb]\ndata_dir = {:?}\n",
+            tmp.path().join("data")
+        ),
+    )
+    .expect("write config");
+    let db = DLmdb::open_from_file(&config_path).await.expect("open db");
     db.wait_ready(std::time::Duration::from_secs(5)).await.expect("ready");
     let app = Router::new().route("/kv/{key}", route()).with_state(Arc::new(db));
     (tmp, app)

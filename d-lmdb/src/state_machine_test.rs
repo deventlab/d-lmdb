@@ -8,6 +8,7 @@ use d_engine::Error as EngineError;
 use d_engine::StateMachine;
 use d_engine::state_machine_test::StateMachineBuilder;
 use d_engine::state_machine_test::StateMachineTestSuite;
+use d_engine::state_machine_test::copy_storage_dir;
 use tempfile::TempDir;
 
 use crate::config::DLmdbConfig;
@@ -15,23 +16,51 @@ use crate::state_machine::LmdbStateMachine;
 
 struct LmdbStateMachineBuilder {
     temp_dir: TempDir,
+    // How many times `build()` ran: every build gets its own directory.
+    builds: std::sync::atomic::AtomicUsize,
 }
 
 impl LmdbStateMachineBuilder {
     fn new() -> Self {
         Self {
             temp_dir: TempDir::new().expect("temp dir"),
+            builds: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// The directory the last `build()` used.
+    fn current_dir(&self) -> std::path::PathBuf {
+        let n = self.builds.load(std::sync::atomic::Ordering::SeqCst);
+        self.temp_dir.path().join(format!("lmdb_{n}"))
+    }
+
+    async fn open_current(&self) -> Result<Arc<dyn StateMachine>, EngineError> {
+        let config = DLmdbConfig::new(self.temp_dir.path());
+        Ok(Arc::new(
+            LmdbStateMachine::new(self.current_dir().join("lmdb_sm"), &config).await?,
+        ))
     }
 }
 
 #[async_trait]
 impl StateMachineBuilder for LmdbStateMachineBuilder {
     async fn build(&self) -> Result<Arc<dyn StateMachine>, EngineError> {
-        let path = self.temp_dir.path().join("lmdb_sm");
-        let config = DLmdbConfig::new(self.temp_dir.path());
-        let sm = LmdbStateMachine::new(path, &config).await?;
-        Ok(Arc::new(sm))
+        self.builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.open_current().await
+    }
+
+    async fn reopen(&self) -> Result<Arc<dyn StateMachine>, EngineError> {
+        self.open_current().await
+    }
+
+    async fn build_from_crash_image(&self) -> Result<Option<Arc<dyn StateMachine>>, EngineError> {
+        // Under `temp_dir`, so the image is removed with the builder even if copying fails.
+        let image = TempDir::new_in(self.temp_dir.path()).expect("temp dir").keep();
+        copy_storage_dir(&self.current_dir().join("lmdb_sm"), &image.join("lmdb_sm"))
+            .map_err(|e| EngineError::Fatal(e.to_string()))?;
+        let config = DLmdbConfig::new(&image);
+        let sm = LmdbStateMachine::new(image.join("lmdb_sm"), &config).await?;
+        Ok(Some(Arc::new(sm)))
     }
 
     async fn cleanup(&self) -> Result<(), EngineError> {
@@ -73,7 +102,6 @@ fn insert_entry(
         command: Command::Insert {
             key: Bytes::copy_from_slice(key),
             value: Bytes::from(encoded_value),
-            ttl_secs: None,
         },
     }
 }
@@ -158,7 +186,7 @@ async fn test_delete_local_removes_key() {
     sm.apply_chunk(&[insert_entry(1, b"k1", b"v1".to_vec())]).await.unwrap();
     assert_eq!(sm.get(b"k1").unwrap(), Some(Bytes::from_static(b"v1")));
 
-    sm.delete_local(b"k1").unwrap();
+    sm.reader().delete_local(b"k1").unwrap();
 
     assert_eq!(sm.get(b"k1").unwrap(), None);
 }
@@ -181,7 +209,7 @@ async fn test_scan_all_without_filter_returns_values_verbatim() {
     let (sm, _tmp) = make_sm().await;
     sm.apply_chunk(&[insert_entry(1, b"k1", vec![0x00, 0x41])]).await.unwrap();
 
-    let scan = sm.scan_all(None, None::<fn(&[u8]) -> Option<Vec<u8>>>).unwrap();
+    let scan = sm.reader().scan_all(None, None::<fn(&[u8]) -> Option<Vec<u8>>>).unwrap();
     assert_eq!(scan.entries.len(), 1);
     assert_eq!(scan.entries[0].1, Bytes::from(vec![0x00, 0x41]));
 }
@@ -196,7 +224,7 @@ async fn test_scan_all_with_filter_excludes_and_transforms() {
     .await
     .unwrap();
 
-    let scan = sm.scan_all(None, Some(only_long_values)).unwrap();
+    let scan = sm.reader().scan_all(None, Some(only_long_values)).unwrap();
     let keys: Vec<&[u8]> = scan.entries.iter().map(|(k, _)| k.as_ref()).collect();
     assert_eq!(keys, vec![b"long".as_ref()]);
 }
@@ -215,7 +243,7 @@ async fn test_scan_all_with_filter_respects_limit_exactly() {
     .await
     .unwrap();
 
-    let scan = sm.scan_all(Some(2), Some(only_long_values)).unwrap();
+    let scan = sm.reader().scan_all(Some(2), Some(only_long_values)).unwrap();
     let keys: Vec<&[u8]> = scan.entries.iter().map(|(k, _)| k.as_ref()).collect();
     assert_eq!(keys, vec![b"k2".as_ref(), b"k4".as_ref()]);
 }
@@ -232,6 +260,7 @@ async fn test_scan_prefix_returns_empty_for_empty_prefix() {
     sm.apply_chunk(&[insert_entry(1, b"user:1", b"alice".to_vec())]).await.unwrap();
 
     let scan = sm
+        .reader()
         .scan_prefix_bounded(b"", None, None, None::<fn(&[u8]) -> Option<Vec<u8>>>)
         .unwrap();
     assert_eq!(scan.entries.len(), 0);
@@ -249,6 +278,7 @@ async fn test_scan_prefix_returns_matching_keys() {
     .unwrap();
 
     let scan = sm
+        .reader()
         .scan_prefix_bounded(b"user:", None, None, None::<fn(&[u8]) -> Option<Vec<u8>>>)
         .unwrap();
     let keys: Vec<&[u8]> = scan.entries.iter().map(|(k, _)| k.as_ref()).collect();
@@ -267,6 +297,7 @@ async fn test_scan_range_rev_returns_empty_for_empty_start() {
     sm.apply_chunk(&[insert_entry(1, b"a", b"1".to_vec())]).await.unwrap();
 
     let scan = sm
+        .reader()
         .scan_range_rev(b"", b"z", None, None::<fn(&[u8]) -> Option<Vec<u8>>>)
         .unwrap();
     assert_eq!(scan.entries.len(), 0);
@@ -284,6 +315,7 @@ async fn test_scan_range_rev_returns_keys_in_descending_order() {
     .unwrap();
 
     let scan = sm
+        .reader()
         .scan_range_rev(
             b"log:",
             b"log:~",
@@ -310,6 +342,7 @@ async fn test_scan_range_rev_respects_limit() {
     .unwrap();
 
     let scan = sm
+        .reader()
         .scan_range_rev(
             b"log:",
             b"log:~",
@@ -319,4 +352,114 @@ async fn test_scan_range_rev_respects_limit() {
         .unwrap();
     let keys: Vec<&[u8]> = scan.entries.iter().map(|(k, _)| k.as_ref()).collect();
     assert_eq!(keys, vec![b"log:3".as_ref(), b"log:2".as_ref()]);
+}
+
+/// A snapshot exported while entries keep being applied must report exactly the position of the
+/// data it contains.
+///
+/// Entry `n` sets `orders` to `n`, so the value of `orders` in the snapshot is the entry the
+/// exported data has reached. A position behind the data makes the installing node replay
+/// entries the data already contains, which changes the result of a compare-and-swap; a
+/// position ahead of it skips entries for good. d-engine's suite only rejects the second case
+/// at `77e706c1`; this test covers both until the suite checks `position == data` (PR #18).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_generate_snapshot_data_during_apply_returns_position_of_exported_data() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use d_engine::server_storage::SnapshotMetadata;
+
+    for attempt in 0..20 {
+        let (sm, tmp) = make_sm().await;
+        let sm = Arc::new(sm);
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (sm, stop) = (sm.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut n = 1u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let entry = insert_entry(n, b"orders", n.to_string().into_bytes());
+                    sm.apply_chunk(&[entry]).await.expect("apply");
+                    n += 1;
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let snapshot_dir = tmp.path().join("snapshot");
+        let exported = sm
+            .generate_snapshot_data(snapshot_dir.clone())
+            .await
+            .expect("generate snapshot");
+        stop.store(true, Ordering::Relaxed);
+        writer.await.expect("the writer must not panic");
+
+        // Install the snapshot on an empty node to read the data it carries.
+        let target_tmp = TempDir::new().expect("temp dir");
+        let config = DLmdbConfig::new(target_tmp.path());
+        let target = LmdbStateMachine::new(target_tmp.path().join("lmdb"), &config)
+            .await
+            .expect("create target state machine");
+        let metadata = SnapshotMetadata {
+            last_included: Some(exported),
+            checksum: Bytes::from(vec![0; 32]),
+        };
+        target
+            .apply_snapshot_from_file(&metadata, snapshot_dir)
+            .await
+            .expect("install snapshot");
+        let data: u64 = target
+            .get(b"orders")
+            .expect("read orders")
+            .map(|v| String::from_utf8_lossy(&v).parse().expect("a number"))
+            .unwrap_or(0);
+
+        println!(
+            "attempt {attempt}: exported position {}, data {data}",
+            exported.index
+        );
+        assert_eq!(
+            exported.index, data,
+            "attempt {attempt}: the snapshot says it holds entries up to {}, but its data reaches {data}",
+            exported.index
+        );
+    }
+}
+
+/// Installing a snapshot must close the LMDB env it opened on the snapshot directory (#20).
+///
+/// heed keeps every opened env in a process-wide registry, so dropping the handle does not close
+/// it. An env left open holds the snapshot's file and memory map until the process exits, even
+/// after d-engine deletes the directory, so every install leaks one.
+#[tokio::test]
+async fn test_apply_snapshot_from_file_closes_snapshot_env() {
+    use d_engine::server_storage::SnapshotMetadata;
+
+    let (source, source_tmp) = make_sm().await;
+    source
+        .apply_chunk(&[insert_entry(1, b"k", b"v".to_vec())])
+        .await
+        .expect("apply");
+    let snapshot_dir = source_tmp.path().join("snapshot");
+    let exported = source
+        .generate_snapshot_data(snapshot_dir.clone())
+        .await
+        .expect("generate snapshot");
+
+    let (target, _target_tmp) = make_sm().await;
+    let metadata = SnapshotMetadata {
+        last_included: Some(exported),
+        checksum: Bytes::from(vec![0; 32]),
+    };
+    target
+        .apply_snapshot_from_file(&metadata, snapshot_dir.clone())
+        .await
+        .expect("install snapshot");
+
+    let canonical = snapshot_dir.canonicalize().expect("snapshot dir exists");
+    assert!(
+        heed::env_closing_event(&canonical).is_none(),
+        "the snapshot env at {canonical:?} is still open after the install"
+    );
 }
