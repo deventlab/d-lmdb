@@ -120,6 +120,24 @@ async fn test_propose_failed_and_retry_required_map_to_503() {
     }
 }
 
+/// A write the client gave up on can be retried: d-engine reports it as `ConnectionTimeout`
+/// with `retry_after_ms`, so the caller must get 503 with `Retry-After`, not a 500 (#23).
+#[tokio::test]
+async fn test_connection_timeout_maps_to_503_with_retry_after() {
+    let err = Error::Client(ClientApiError::Network {
+        code: ErrorCode::ConnectionTimeout,
+        message: "Operation timed out after 50ms".to_string(),
+        retry_after_ms: Some(1000),
+        leader_hint: None,
+    });
+    let http_err: HttpError = err.into();
+    assert_eq!(http_err.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(http_err.body.trace_id.is_none());
+
+    let resp = http_err.into_response();
+    assert_eq!(resp.headers().get(RETRY_AFTER).unwrap(), "1");
+}
+
 // ── 500 fallback ─────────────────────────────────────────────────────────────
 
 #[tokio::test]
