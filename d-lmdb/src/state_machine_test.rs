@@ -54,7 +54,8 @@ impl StateMachineBuilder for LmdbStateMachineBuilder {
     }
 
     async fn build_from_crash_image(&self) -> Result<Option<Arc<dyn StateMachine>>, EngineError> {
-        let image = TempDir::new().expect("temp dir").keep();
+        // Under `temp_dir`, so the image is removed with the builder even if copying fails.
+        let image = TempDir::new_in(self.temp_dir.path()).expect("temp dir").keep();
         copy_storage_dir(&self.current_dir().join("lmdb_sm"), &image.join("lmdb_sm"))
             .map_err(|e| EngineError::Fatal(e.to_string()))?;
         let config = DLmdbConfig::new(&image);
