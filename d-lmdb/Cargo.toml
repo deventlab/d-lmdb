@@ -1,6 +1,6 @@
 [package]
 name = "d-lmdb"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Example implementation demonstrating how d-engine (Raft) adds distributed replication to LMDB, an embedded key-value store"
 license = "MIT OR Apache-2.0"
