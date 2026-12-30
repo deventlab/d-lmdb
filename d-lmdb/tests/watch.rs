@@ -15,6 +15,7 @@ use d_lmdb::WatchEventType::Progress;
 use d_lmdb::WatchEventType::Put;
 use d_lmdb::Watcher;
 use tempfile::TempDir;
+use tokio::sync::Notify;
 use tokio::time::timeout;
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -229,27 +230,30 @@ async fn test_watch_recv_interrupted_in_select_loses_no_event() {
     let mut watcher = db.watch_prefix("/k/").unwrap();
     let keys: Vec<String> = (0..50).map(|i| format!("/k/{i:02}")).collect();
 
+    let interrupted = Notify::new();
+
     let write = async {
         for key in &keys {
+            // Write only after the timer has interrupted a waiting `recv`.
+            interrupted.notified().await;
             db.put(key, "v").await.unwrap();
         }
     };
     let read = async {
-        let (mut seen, mut interrupted) = (Vec::new(), 0);
+        let mut seen = Vec::new();
         while seen.len() < keys.len() {
             tokio::select! {
                 (_, key, _) = next(&mut watcher) => seen.push(key),
-                () = tokio::time::sleep(Duration::from_millis(1)) => interrupted += 1,
+                () = tokio::time::sleep(Duration::from_millis(1)) => interrupted.notify_one(),
             }
         }
-        (seen, interrupted)
+        seen
     };
-    let (_, (seen, interrupted)) = timeout(DEADLINE, async { tokio::join!(write, read) })
+    let (_, seen) = timeout(DEADLINE, async { tokio::join!(write, read) })
         .await
         .expect("all events");
 
     assert_eq!(seen, keys);
-    assert!(interrupted > 0, "the timer never came first");
     db.close().await.unwrap();
 }
 

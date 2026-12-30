@@ -3,11 +3,15 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use config::Config;
+use config::ConfigError;
 use config::File;
 use serde::Deserialize;
 
 use crate::Error;
 use crate::Result;
+
+/// The longest key LMDB can store.
+pub(crate) const LMDB_MAX_KEY_BYTES: usize = 511;
 
 /// Configuration for a `DLmdb` node: data location, LMDB map size, and key/value size limits.
 #[derive(Deserialize)]
@@ -22,7 +26,7 @@ pub(crate) struct DLmdbConfig {
     /// when it is full. Default: 1 GiB.
     pub(crate) raft_log_size: usize,
 
-    /// Maximum accepted key size in bytes. Default: 512.
+    /// Maximum accepted key size in bytes, from 1 to 511. Default: 511.
     pub(crate) max_key_bytes: usize,
     /// Maximum accepted value size in bytes. Default: 1MB.
     pub(crate) max_value_bytes: usize,
@@ -51,11 +55,17 @@ impl DLmdbConfig {
             .add_source(File::with_name(path_str))
             .build()?
             .try_deserialize()?;
+        let max_key_bytes = root.lmdb.max_key_bytes;
+        if !(1..=LMDB_MAX_KEY_BYTES).contains(&max_key_bytes) {
+            return Err(Error::ConfigError(ConfigError::Message(format!(
+                "max_key_bytes must be from 1 to {LMDB_MAX_KEY_BYTES}, got {max_key_bytes}"
+            ))));
+        }
         Ok(Self {
             data_dir: root.lmdb.data_dir,
             map_size_gb: root.lmdb.map_size_gb * 1024 * 1024 * 1024,
             raft_log_size: mib_to_bytes(root.lmdb.raft_log_size_mb),
-            max_key_bytes: root.lmdb.max_key_bytes,
+            max_key_bytes,
             max_value_bytes: root.lmdb.max_value_bytes,
         })
     }
@@ -92,9 +102,9 @@ fn mib_to_bytes(mib: NonZeroU32) -> usize {
     mib.get() as usize * 1024 * 1024
 }
 
-/// default 512
+/// default 511, the longest key LMDB can store
 fn default_max_key_bytes() -> usize {
-    512
+    LMDB_MAX_KEY_BYTES
 }
 
 /// default 1MB

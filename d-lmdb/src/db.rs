@@ -14,6 +14,7 @@ use d_engine::ScanResult;
 use crate::Error;
 use crate::Result;
 use crate::config::DLmdbConfig;
+use crate::config::LMDB_MAX_KEY_BYTES;
 use crate::lock::DataDirLock;
 use crate::state_machine::LmdbReader;
 use crate::state_machine::LmdbStateMachine;
@@ -317,6 +318,16 @@ impl DLmdb {
         &self,
         ops: Vec<BatchOp>,
     ) -> Result<()> {
+        for op in &ops {
+            match op {
+                BatchOp::Insert { key, value } => {
+                    validate_key(key, self.max_key_bytes)?;
+                    validate_value(value, self.max_value_bytes)?;
+                }
+                BatchOp::Delete { key } => validate_key(key, LMDB_MAX_KEY_BYTES)?,
+            }
+        }
+
         let encoded: Vec<BatchOp> = ops
             .into_iter()
             .map(|op| match op {
@@ -336,6 +347,9 @@ impl DLmdb {
         &self,
         key: impl AsRef<[u8]>,
     ) -> Result<()> {
+        // Not `max_key_bytes`: after lowering it, longer keys must still be deletable.
+        validate_key(key.as_ref(), LMDB_MAX_KEY_BYTES)?;
+
         self.inner.client().delete(key).await?;
         Ok(())
     }
@@ -346,6 +360,9 @@ impl DLmdb {
         key: impl AsRef<[u8]> + Send,
         value: impl AsRef<[u8]> + Send,
     ) -> Result<bool> {
+        validate_key(key.as_ref(), self.max_key_bytes)?;
+        validate_value(value.as_ref(), self.max_value_bytes)?;
+
         Ok(self
             .inner
             .client()
@@ -360,6 +377,9 @@ impl DLmdb {
         expected: Option<impl AsRef<[u8]> + Send>,
         new_value: impl AsRef<[u8]> + Send,
     ) -> Result<bool> {
+        validate_key(key.as_ref(), self.max_key_bytes)?;
+        validate_value(new_value.as_ref(), self.max_value_bytes)?;
+
         let enc_expected = expected.map(|e| Value::encode_raw(e.as_ref()));
         let enc_new = Value::encode_raw(new_value.as_ref());
         Ok(self
@@ -483,6 +503,9 @@ fn validate_key(
     key: &[u8],
     max: usize,
 ) -> Result<()> {
+    if key.is_empty() {
+        return Err(Error::EmptyKey);
+    }
     if key.len() > max {
         return Err(Error::KeyTooLarge(key.len()));
     }

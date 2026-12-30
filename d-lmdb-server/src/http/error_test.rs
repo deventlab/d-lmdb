@@ -42,6 +42,12 @@ async fn test_key_too_large_maps_to_400() {
 }
 
 #[tokio::test]
+async fn test_empty_key_maps_to_400() {
+    let http_err: HttpError = Error::EmptyKey.into();
+    assert_eq!(http_err.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn test_value_too_large_maps_to_400() {
     let http_err: HttpError = Error::ValueTooLarge(2_000_000).into();
     assert_eq!(http_err.status, StatusCode::BAD_REQUEST);

@@ -95,7 +95,7 @@ Every non-2xx response is JSON: `{"error":"...","leader_hint":{...},"trace_id":"
 `leader_hint` and `trace_id` are included only when relevant; extractor-level
 rejections are normalized into the same shape.
 
-- `400` = client error
+- `400` = client error, for example a key longer than 511 bytes
 - `503` = not leader / cluster unavailable / write timed out, retry. A write that timed out may or may not have been applied: check before you retry it.
 - `500` = server error; check `trace_id` in logs
 

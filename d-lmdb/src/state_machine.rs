@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use d_engine::ApplyEntry;
 use d_engine::ApplyResult;
+use d_engine::BatchOp;
 use d_engine::Command;
 use d_engine::ScanResult;
 use d_engine::StateMachine;
@@ -25,8 +26,10 @@ use heed::EnvOpenOptions;
 use heed::types::Bytes as LmdbBytes;
 use tracing::error;
 use tracing::info;
+use tracing::warn;
 
 use crate::config::DLmdbConfig;
+use crate::config::LMDB_MAX_KEY_BYTES;
 
 const DB_KV: &str = "kv";
 const DB_META: &str = "meta";
@@ -245,6 +248,25 @@ impl LmdbStateMachine {
         })?;
         info!(?snapshot_path, "Snapshot applied");
         Ok(())
+    }
+}
+
+/// Whether LMDB can apply this command. If not, every node skips it; stopping would repeat after
+/// each restart.
+///
+/// Do not use `max_key_bytes` here: it can differ between nodes, and then their data would too.
+fn has_valid_keys(command: &Command) -> bool {
+    let can_write = |key: &[u8]| (1..=LMDB_MAX_KEY_BYTES).contains(&key.len());
+    // LMDB accepts deleting a key that is too long; it just finds nothing.
+    let can_delete = |key: &[u8]| !key.is_empty();
+    match command {
+        Command::Insert { key, .. } | Command::CompareAndSwap { key, .. } => can_write(key),
+        Command::Delete { key } => can_delete(key),
+        Command::Batch { ops } => ops.iter().all(|op| match op {
+            BatchOp::Insert { key, .. } => can_write(key),
+            BatchOp::Delete { key } => can_delete(key),
+        }),
+        Command::Noop => true,
     }
 }
 
@@ -529,6 +551,10 @@ impl StateMachine for LmdbStateMachine {
 
         for entry in chunk {
             let result = match &entry.command {
+                command if !has_valid_keys(command) => {
+                    warn!(index = entry.index, "Skipped an entry with an invalid key");
+                    ApplyResult::failure(entry.index)
+                }
                 Command::Insert { key, value } => {
                     self.reader
                         .kv_db
@@ -565,13 +591,13 @@ impl StateMachine for LmdbStateMachine {
                 Command::Batch { ops } => {
                     for op in ops {
                         match op {
-                            d_engine::BatchOp::Insert { key, value } => {
+                            BatchOp::Insert { key, value } => {
                                 self.reader
                                     .kv_db
                                     .put(&mut wtxn, key.as_ref(), value.as_ref())
                                     .map_err(io::Error::other)?;
                             }
-                            d_engine::BatchOp::Delete { key } => {
+                            BatchOp::Delete { key } => {
                                 self.reader
                                     .kv_db
                                     .delete(&mut wtxn, key.as_ref())

@@ -2,7 +2,7 @@
 //!
 //! | Status | Trigger |
 //! |---|---|
-//! | 400 | `KeyTooLarge` / `ValueTooLarge` / `Business{InvalidRequest}` |
+//! | 400 | `EmptyKey` / `KeyTooLarge` / `ValueTooLarge` / `Business{InvalidRequest}` |
 //! | 503 | `Network{NotLeader\|ConnectionTimeout}` (+ `leader_hint`, `Retry-After`) / `Business{ClusterUnavailable\|ProposeFailed\|RetryRequired\|TermOutdated}` |
 //! | 500 | everything else — generic message by responsibility layer + `trace_id` |
 //!
@@ -112,7 +112,9 @@ impl HttpError {
 impl From<d_lmdb::Error> for HttpError {
     fn from(err: d_lmdb::Error) -> Self {
         match &err {
-            d_lmdb::Error::KeyTooLarge(_) | d_lmdb::Error::ValueTooLarge(_) => {
+            d_lmdb::Error::EmptyKey
+            | d_lmdb::Error::KeyTooLarge(_)
+            | d_lmdb::Error::ValueTooLarge(_) => {
                 Self::plain(StatusCode::BAD_REQUEST, &err.to_string())
             }
 
