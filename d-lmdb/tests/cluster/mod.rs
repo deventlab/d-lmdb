@@ -67,7 +67,7 @@ pub fn run_node() {
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        let db = Arc::new(DLmdb::open_from_file(&config).await.expect("open the node"));
+        // Read stdin before opening the node: a full pipe would block the test.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         thread::spawn(move || {
             for line in std::io::stdin().lines() {
@@ -77,6 +77,7 @@ pub fn run_node() {
                 }
             }
         });
+        let db = Arc::new(DLmdb::open_from_file(&config).await.expect("open the node"));
         // The test harness has printed "test ... " without a newline before this point.
         answer("\n0 ready");
         while let Some(line) = rx.recv().await {
@@ -527,8 +528,12 @@ pub fn wait_for<T>(
 fn free_ports() -> Vec<u16> {
     // Test processes, and tests in one process, run side by side: each starts at its own port.
     static CLUSTERS: AtomicUsize = AtomicUsize::new(0);
-    let cluster = CLUSTERS.fetch_add(1, Ordering::SeqCst) % 6;
-    let first = 20_000 + (std::process::id() % 1_000) as u16 * 20 + (cluster * NODES) as u16;
+    let cluster = CLUSTERS.fetch_add(1, Ordering::SeqCst);
+    assert!(
+        cluster < 13,
+        "a test process has 40 ports, 3 for each cluster"
+    );
+    let first = 20_000 + (std::process::id() % 300) as u16 * 40 + (cluster * NODES) as u16;
     let mut ports = Vec::new();
     for port in first..first + 5_000 {
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
@@ -599,10 +604,11 @@ impl Writers {
     }
 
     /// Stops all writers, then writes one more key that must be acknowledged.
-    pub fn finish(self) -> Vec<Op> {
+    pub fn finish(mut self) -> Vec<Op> {
         self.stop.store(true, Ordering::SeqCst);
+        let threads = std::mem::take(&mut self.threads);
         let mut ops: Vec<Op> =
-            self.threads.into_iter().flat_map(|t| t.join().expect("writer")).collect();
+            threads.into_iter().flat_map(|t| t.join().expect("writer")).collect();
         let mut attempt = 0;
         wait_for("a final acknowledged write", || {
             attempt += 1;
@@ -617,6 +623,17 @@ impl Writers {
             done.then_some(())
         });
         ops
+    }
+}
+
+/// When a test fails, the writers must let go of the cluster, or its nodes and logs are not
+/// handled by `Cluster::drop`.
+impl Drop for Writers {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
     }
 }
 
