@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -17,6 +18,9 @@ pub(crate) struct DLmdbConfig {
     /// Default: 10 GiB — adjust for your expected data volume.
     #[serde(default = "default_map_size_gb")]
     pub(crate) map_size_gb: usize,
+    /// Space for the Raft log, in bytes. The log shrinks only after a snapshot, and the node stops
+    /// when it is full. Default: 1 GiB.
+    pub(crate) raft_log_size: usize,
 
     /// Maximum accepted key size in bytes. Default: 512.
     pub(crate) max_key_bytes: usize,
@@ -30,6 +34,7 @@ impl DLmdbConfig {
         Self {
             data_dir: data_path.as_ref().to_path_buf(),
             map_size_gb: 10 * 1024 * 1024 * 1024, //10 GiB
+            raft_log_size: mib_to_bytes(default_raft_log_size_mb()),
             max_key_bytes: default_max_key_bytes(),
             max_value_bytes: default_max_value_bytes(),
         }
@@ -49,6 +54,7 @@ impl DLmdbConfig {
         Ok(Self {
             data_dir: root.lmdb.data_dir,
             map_size_gb: root.lmdb.map_size_gb * 1024 * 1024 * 1024,
+            raft_log_size: mib_to_bytes(root.lmdb.raft_log_size_mb),
             max_key_bytes: root.lmdb.max_key_bytes,
             max_value_bytes: root.lmdb.max_value_bytes,
         })
@@ -60,6 +66,8 @@ struct LmdbFileSection {
     data_dir: PathBuf,
     #[serde(default = "default_map_size_gb")]
     map_size_gb: usize,
+    #[serde(default = "default_raft_log_size_mb")]
+    raft_log_size_mb: NonZeroU32,
     #[serde(default = "default_max_key_bytes")]
     max_key_bytes: usize,
     #[serde(default = "default_max_value_bytes")]
@@ -75,6 +83,15 @@ fn default_map_size_gb() -> usize {
     10
 }
 
+/// default 1 GiB
+fn default_raft_log_size_mb() -> NonZeroU32 {
+    const { NonZeroU32::new(1024).unwrap() }
+}
+
+fn mib_to_bytes(mib: NonZeroU32) -> usize {
+    mib.get() as usize * 1024 * 1024
+}
+
 /// default 512
 fn default_max_key_bytes() -> usize {
     512
@@ -84,3 +101,7 @@ fn default_max_key_bytes() -> usize {
 fn default_max_value_bytes() -> usize {
     1024 * 1024
 }
+
+#[cfg(test)]
+#[path = "config_test.rs"]
+mod config_test;

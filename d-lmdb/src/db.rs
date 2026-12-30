@@ -58,7 +58,10 @@ impl DLmdb {
         let raft_dir = dlmdb_config.data_dir.join("raft");
         let lmdb_dir = dlmdb_config.data_dir.join("lmdb");
 
-        let storage_engine = Arc::new(LmdbStorageEngine::new(raft_dir)?);
+        let storage_engine = Arc::new(LmdbStorageEngine::new(
+            raft_dir,
+            dlmdb_config.raft_log_size,
+        )?);
         let state_machine = LmdbStateMachine::new(lmdb_dir, &dlmdb_config).await?;
         // The engine owns `state_machine` from here on; local reads go through this reader.
         let reader = state_machine.reader();
@@ -89,7 +92,10 @@ impl DLmdb {
 
         let data_dir_lock = DataDirLock::acquire(path_str)?;
 
-        let storage_engine = Arc::new(LmdbStorageEngine::new(raft_dir)?);
+        let storage_engine = Arc::new(LmdbStorageEngine::new(
+            raft_dir,
+            dlmdb_config.raft_log_size,
+        )?);
         let state_machine = LmdbStateMachine::new(lmdb_dir, &dlmdb_config).await?;
         // The engine owns `state_machine` from here on; local reads go through this reader.
         let reader = state_machine.reader();

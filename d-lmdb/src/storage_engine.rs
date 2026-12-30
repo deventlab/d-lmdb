@@ -21,8 +21,6 @@ const DB_META: &str = "meta";
 const KEY_HARD_STATE: &[u8] = b"hard_state";
 const KEY_PURGE_BOUNDARY: &[u8] = b"purge_boundary";
 
-const WAL_MAP_SIZE: usize = 128 * 1024 * 1024;
-
 #[derive(Debug)]
 pub(crate) struct LmdbStorageEngine {
     env: Env,
@@ -32,12 +30,15 @@ pub(crate) struct LmdbStorageEngine {
 }
 
 impl LmdbStorageEngine {
-    pub(crate) fn new(raft_dir: PathBuf) -> io::Result<Self> {
+    pub(crate) fn new(
+        raft_dir: PathBuf,
+        map_size: usize,
+    ) -> io::Result<Self> {
         std::fs::create_dir_all(&raft_dir)?;
 
         let env = unsafe {
             EnvOpenOptions::new()
-                .map_size(WAL_MAP_SIZE)
+                .map_size(map_size)
                 .max_dbs(2)
                 .open(&raft_dir)
                 .map_err(io::Error::other)?

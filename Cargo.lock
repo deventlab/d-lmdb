@@ -398,7 +398,7 @@ dependencies = [
 [[package]]
 name = "d-engine"
 version = "0.2.4"
-source = "git+https://github.com/DEventLab/d-engine?branch=main#77e706c15e1540f530b77e7b402c9faed372820c"
+source = "git+https://github.com/DEventLab/d-engine?branch=main#bcefd9b6d4009fd58c28eca7aa316f6e388c0e35"
 dependencies = [
  "d-engine-server",
 ]
@@ -406,7 +406,7 @@ dependencies = [
 [[package]]
 name = "d-engine-core"
 version = "0.2.4"
-source = "git+https://github.com/DEventLab/d-engine?branch=main#77e706c15e1540f530b77e7b402c9faed372820c"
+source = "git+https://github.com/DEventLab/d-engine?branch=main#bcefd9b6d4009fd58c28eca7aa316f6e388c0e35"
 dependencies = [
  "arc-swap",
  "async-stream",
@@ -429,6 +429,7 @@ dependencies = [
  "parking_lot",
  "prost",
  "rand 0.9.5",
+ "rand_chacha",
  "serde",
  "sha2",
  "tar",
@@ -445,7 +446,7 @@ dependencies = [
 [[package]]
 name = "d-engine-proto"
 version = "0.2.4"
-source = "git+https://github.com/DEventLab/d-engine?branch=main#77e706c15e1540f530b77e7b402c9faed372820c"
+source = "git+https://github.com/DEventLab/d-engine?branch=main#bcefd9b6d4009fd58c28eca7aa316f6e388c0e35"
 dependencies = [
  "bytes",
  "prost",
@@ -459,7 +460,7 @@ dependencies = [
 [[package]]
 name = "d-engine-server"
 version = "0.2.4"
-source = "git+https://github.com/DEventLab/d-engine?branch=main#77e706c15e1540f530b77e7b402c9faed372820c"
+source = "git+https://github.com/DEventLab/d-engine?branch=main#bcefd9b6d4009fd58c28eca7aa316f6e388c0e35"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -978,7 +979,7 @@ dependencies = [
  "hyper",
  "libc",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tokio",
  "tower-service",
  "tracing",
