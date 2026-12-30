@@ -19,6 +19,7 @@ use crate::state_machine::LmdbReader;
 use crate::state_machine::LmdbStateMachine;
 use crate::storage_engine::LmdbStorageEngine;
 use crate::unix_now_secs;
+use crate::watch::Watcher;
 use crate::wire::Value;
 
 type Inner = EmbeddedEngine;
@@ -366,6 +367,31 @@ impl DLmdb {
             .client()
             .compare_and_swap(key, enc_expected.as_deref(), enc_new)
             .await?)
+    }
+
+    // ---- watch: changes applied by this node ----------------------------------
+
+    /// Watch one key for changes. Works on every node, also on a follower.
+    ///
+    /// You get changes made after this call. A change made just before it may also arrive.
+    /// See [`Watcher`] for a full example.
+    pub fn watch(
+        &self,
+        key: impl AsRef<[u8]>,
+    ) -> Result<Watcher> {
+        Ok(Watcher::new(self.inner.client().watch(key)?))
+    }
+
+    /// Watch all keys under a prefix. The rest is the same as for [`watch`](Self::watch).
+    ///
+    /// # Errors
+    ///
+    /// The prefix must start and end with `/`, for example `/tasks/`.
+    pub fn watch_prefix(
+        &self,
+        prefix: impl AsRef<[u8]>,
+    ) -> Result<Watcher> {
+        Ok(Watcher::new(self.inner.client().watch_prefix(prefix)?))
     }
 
     /// Returns the current leader, or `None` if no leader is elected yet.

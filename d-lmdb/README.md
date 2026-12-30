@@ -64,6 +64,11 @@ db.batch(vec![
     BatchOp::Delete { key: b"b".to_vec() },
 ]).await?;
 
+// Watch — get told when a key changes, on any node
+let mut watcher = db.watch(b"config")?;                     // one key
+let mut watcher = db.watch_prefix(b"/tasks/")?;             // must start and end with '/'
+while let Some(event) = watcher.recv().await? { /* Put, Delete, Canceled or Progress */ }
+
 // Cluster / lifecycle
 db.leader();           // Option<LeaderInfo>
 db.is_leader();        // bool
@@ -79,6 +84,21 @@ d-lmdb exposes the tradeoff explicitly:
 | ----------------------- | ------------ | ------------------------------------------------------------- |
 | `get(key)`              | Eventual     | Default — local read, may lag the leader by replication delay |
 | `get_linearizable(key)` | Linearizable | When you need read-your-writes after a concurrent write       |
+
+## Watch
+
+A watch tells you that a key changed, so you do not have to scan all the time.
+
+1. Call `watch_prefix("/tasks/")`.
+2. Scan `/tasks/` once, to find what is already there.
+3. Call `recv()` in a loop to get each new change.
+4. If you receive `Canceled`, some changes were missed. Start again from step 1.
+
+A watch can miss changes without telling you, for example when a node was offline and catches up. So also scan from time to time, for example once a minute.
+
+You are not told when a key expires.
+
+See the documentation of `Watcher` for a complete example.
 
 ## Architecture
 
