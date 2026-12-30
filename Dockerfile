@@ -8,7 +8,8 @@ FROM rust:1.89-slim-bookworm AS chef
 RUN apt-get update \
     && apt-get install -y --no-install-recommends protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
-RUN cargo install cargo-chef --locked
+# Pinned: 0.1.79 needs rustc 1.91.
+RUN cargo install cargo-chef --locked --version 0.1.78
 WORKDIR /app
 
 FROM chef AS planner
