@@ -112,10 +112,16 @@ log_dir = "/data/logs"
 [lmdb]
 data_dir = "/data/lmdb"
 map_size_gb = 10
+raft_log_size_mb = 1024
 
 [http]
 listen_address = "0.0.0.0:8080"
 ```
+
+`raft_log_size_mb` is the space for the Raft log. The log shrinks only after a
+snapshot, by default every 10,000 entries, so large values need more space. A
+node whose log is full stops and keeps its data: raise the value and restart it.
+Nodes with the same settings fill up together, so raise it on all of them.
 
 Path via `d-lmdb-server serve --config <path>`, or the `CONFIG` env var
 (what Docker uses). `d-lmdb-server healthcheck` probes `/status`.

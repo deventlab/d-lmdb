@@ -7,6 +7,7 @@ log_dir = "/data/logs"
 [lmdb]
 data_dir = "/data/lmdb"
 map_size_gb = 10
+raft_log_size_mb = 1024
 
 [http]
 listen_address = "0.0.0.0:8080"
