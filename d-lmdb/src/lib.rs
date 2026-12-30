@@ -35,6 +35,7 @@ mod lock;
 mod state_machine;
 mod storage_engine;
 mod time;
+mod watch;
 mod wire;
 
 pub use d_engine::BatchOp;
@@ -42,7 +43,10 @@ pub use d_engine::ClientApiError;
 pub use d_engine::ErrorCode;
 pub use d_engine::LeaderHint;
 pub use d_engine::LeaderInfo;
+pub use d_engine::WatchEvent;
+pub use d_engine::WatchEventType;
 pub use db::DLmdb;
 pub use error::Error;
 pub use error::Result;
 pub(crate) use time::*;
+pub use watch::Watcher;
