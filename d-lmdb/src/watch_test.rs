@@ -20,10 +20,11 @@ fn event(
 }
 
 #[test]
-fn test_decode_event_put_strips_both_headers() {
+fn test_decode_event_put_strips_all_headers() {
     let raw = Value::encode_raw(b"v");
     let expired = Value::encode_ttl(b"v", Some(1));
-    for stored in [raw, expired] {
+    let logged = Value::add_write_time(&raw, 1);
+    for stored in [raw, expired, logged] {
         let decoded = decode_event(event(WatchEventType::Put, stored)).unwrap();
         assert_eq!(decoded.value, "v");
         assert_eq!((decoded.key, decoded.revision), (Bytes::from("k"), 7));

@@ -22,6 +22,15 @@
 //!
 //!   [0x00][payload...]                         — raw value (no TTL)
 //!   [0x01][expires_at: u64 big-endian][payload...]  — TTL value
+//!
+//! # Write time
+//!
+//! In the Raft log, the envelope of a written value is prefixed with the time of the write:
+//!
+//!   [0x02][written_at: u64 big-endian][envelope...]
+//!
+//! All nodes use it to decide whether a key has expired, so they get the same result. It is
+//! removed before the value is stored.
 
 #[cfg(test)]
 #[path = "values_test.rs"]
@@ -29,8 +38,10 @@ mod values_test;
 
 const TAG_RAW: u8 = 0x00;
 const TAG_TTL: u8 = 0x01;
+const TAG_WRITE_TIME: u8 = 0x02;
 
 const TTL_HEADER_LEN: usize = 1 + 8; // tag + u64 expires_at
+const WRITE_TIME_HEADER_LEN: usize = 1 + 8; // tag + u64 written_at
 
 pub enum Value<'a> {
     Raw(&'a [u8]),
@@ -59,6 +70,29 @@ impl<'a> Value<'a> {
         buf.extend_from_slice(&ts.to_be_bytes());
         buf.extend_from_slice(payload);
         buf
+    }
+
+    /// Prefix an encoded value with the time of the write (Unix secs).
+    pub(crate) fn add_write_time(
+        encoded: &[u8],
+        written_at: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(WRITE_TIME_HEADER_LEN + encoded.len());
+        buf.push(TAG_WRITE_TIME);
+        buf.extend_from_slice(&written_at.to_be_bytes());
+        buf.extend_from_slice(encoded);
+        buf
+    }
+
+    /// Split a value from the Raft log into the time of the write and the value to store.
+    /// Entries written by older versions have no time.
+    pub(crate) fn split_write_time(logged: &[u8]) -> (Option<u64>, &[u8]) {
+        match logged.split_first_chunk::<WRITE_TIME_HEADER_LEN>() {
+            Some(([TAG_WRITE_TIME, time @ ..], encoded)) => {
+                (Some(u64::from_be_bytes(*time)), encoded)
+            }
+            _ => (None, logged),
+        }
     }
 
     /// Decode stored bytes back into an Envelope.
