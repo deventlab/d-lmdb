@@ -1,4 +1,4 @@
-//! What an application sees through `watch` and `watch_prefix`.
+//! What an application sees through `watch`, `watch_prefix` and `watch_leader`.
 
 use std::net::TcpListener;
 use std::path::Path;
@@ -296,4 +296,62 @@ async fn test_watch_on_follower_delivers_writes_of_the_leader() {
     for node in nodes {
         node.close().await.unwrap();
     }
+}
+
+/// Both remaining nodes are told, so also the one that leads now.
+#[tokio::test]
+async fn test_watch_leader_leader_closed_other_nodes_get_the_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut nodes = open_nodes(dir.path(), 3, "").await;
+    let old = nodes[0].leader().unwrap();
+    nodes.remove(old.leader_id as usize - 1).close().await.unwrap();
+
+    let (mut a, mut b) = (nodes[0].watch_leader(), nodes[1].watch_leader());
+    let told = async {
+        loop {
+            let (seen_by_a, seen_by_b) = (*a.borrow_and_update(), *b.borrow_and_update());
+            // The nodes may need more than one election to agree.
+            if seen_by_a == seen_by_b && seen_by_a.is_some_and(|l| l.leader_id != old.leader_id) {
+                return;
+            }
+            tokio::select! {
+                changed = a.changed() => changed.unwrap(),
+                changed = b.changed() => changed.unwrap(),
+            }
+        }
+    };
+    timeout(DEADLINE, told).await.expect("both nodes know the new leader");
+    for node in nodes {
+        node.close().await.unwrap();
+    }
+}
+
+/// A leader that loses contact with the other nodes is told that it no longer leads.
+#[tokio::test]
+async fn test_watch_leader_other_nodes_gone_leader_is_told_to_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut nodes = open_nodes(dir.path(), 3, "").await;
+    let id = nodes[0].leader().unwrap().leader_id;
+    let node = nodes.remove(id as usize - 1);
+    let mut leader = node.watch_leader();
+    for other in nodes {
+        other.close().await.unwrap();
+    }
+
+    let no_leader = timeout(DEADLINE, leader.wait_for(Option::is_none)).await;
+    no_leader.expect("the node is told in time").unwrap();
+    assert!(!node.is_leader());
+    node.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_watch_leader_node_closed_ends_waiting() {
+    let (_dir, db) = open_node("").await;
+    let mut leader = db.watch_leader();
+    leader.borrow_and_update();
+
+    db.close().await.unwrap();
+
+    let ended = async { while leader.changed().await.is_ok() {} };
+    timeout(DEADLINE, ended).await.expect("waiting ends");
 }

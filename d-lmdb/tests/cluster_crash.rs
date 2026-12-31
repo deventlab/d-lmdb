@@ -79,6 +79,33 @@ fn test_acked_writes_leader_killed_repeatedly_survive() {
     run.verify();
 }
 
+/// `watch_leader` tells a node that it leads. One linearizable read and a scan must then show every
+/// write that the killed leader has acknowledged.
+#[test]
+fn test_new_leader_told_by_watch_reads_all_acked_writes_of_the_killed_one() {
+    let cluster = Cluster::start();
+    for round in 0..rounds(4) {
+        let old = cluster.leader();
+        let mut ops = cluster.write_burst(old, &round.to_string());
+        cluster.kill(old);
+
+        let read = cluster.first_read_of_new_leader(old);
+
+        ops.retain(|op| op.outcome == Outcome::Acked);
+        assert!(!ops.is_empty(), "round {round}: no write was acknowledged");
+        for op in ops {
+            assert_eq!(
+                read.get(&op.key),
+                Some(&op.value),
+                "round {round}, {}",
+                op.key
+            );
+        }
+        cluster.restart(old);
+        cluster.wait_caught_up(old);
+    }
+}
+
 /// The node is down until the others have purged the entries it needs, and is killed once more
 /// while it catches up.
 #[test]
