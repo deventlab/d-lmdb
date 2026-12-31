@@ -31,10 +31,12 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
+use bytes::Bytes;
 use d_lmdb::ClientApiError;
 use d_lmdb::DLmdb;
 use d_lmdb::Error;
 use d_lmdb::ErrorCode;
+use d_lmdb::LeaderInfo;
 use history::Dump;
 use history::Kind;
 use history::Op;
@@ -49,6 +51,8 @@ pub const DEFAULT_LOG_MB: usize = 1024;
 pub const NODE_TEST: &str = "cluster_node_process";
 const NODE_CONFIG_ENV: &str = "D_LMDB_TEST_NODE_CONFIG";
 
+/// Start of the keys that `Cluster::write_burst` writes.
+const BURST_PREFIX: &str = "/burst/";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long the cluster may take to elect, to catch up or to become equal. Longer is a failure.
 pub const DEADLINE: Duration = Duration::from_secs(30);
@@ -117,14 +121,10 @@ async fn execute(
         ["status"] => db
             .scan_prefix("no-such-key", None, Some(1))
             .map(|scan| format!("status {} {}", db.is_leader(), scan.revision)),
-        ["dump"] => db.scan_all(None).map(|scan| {
-            let mut line = format!("dump {}", scan.revision);
-            for (key, value) in &scan.entries {
-                let key = String::from_utf8_lossy(key);
-                write!(line, " {key}={}", String::from_utf8_lossy(value)).unwrap();
-            }
-            line
-        }),
+        ["dump"] => db.scan_all(None).map(|scan| dump_line(scan.revision, &scan.entries)),
+        ["read-as-new-leader", old, me] => {
+            read_as_new_leader(db, old.parse().unwrap(), me.parse().unwrap()).await
+        }
         _ => panic!("unknown command: {command}"),
     };
     result.unwrap_or_else(|error| match error {
@@ -134,6 +134,41 @@ async fn execute(
         }) => "not-leader".to_string(),
         error => format!("error {error:?}").replace('\n', " "),
     })
+}
+
+fn dump_line(
+    revision: u64,
+    entries: &[(Bytes, Bytes)],
+) -> String {
+    let mut line = format!("dump {revision}");
+    for (key, value) in entries {
+        let key = String::from_utf8_lossy(key);
+        write!(line, " {key}={}", String::from_utf8_lossy(value)).unwrap();
+    }
+    line
+}
+
+/// What an application does that runs its job on the leader: wait until this node leads, do one
+/// linearizable read, then scan. Answers "follower" when another node leads.
+async fn read_as_new_leader(
+    db: &DLmdb,
+    old: u32,
+    me: u32,
+) -> d_lmdb::Result<String> {
+    let mut leader = db.watch_leader();
+    loop {
+        let new = |leader: &Option<LeaderInfo>| leader.is_some_and(|l| l.leader_id != old);
+        let leader = leader.wait_for(new).await.expect("the node is open").unwrap();
+        if leader.leader_id != me {
+            return Ok("follower".to_string());
+        }
+        // Fails if this node has already lost the lead again.
+        if db.get_linearizable("no-such-key").await.is_ok() {
+            let scan = db.scan_prefix(BURST_PREFIX, None, None)?;
+            return Ok(dump_line(scan.revision, &scan.entries));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 // ---- one running process ----------------------------------------------------
@@ -445,6 +480,57 @@ impl Cluster {
         node: usize,
     ) -> Option<(u64, Dump)> {
         let answer = self.request(node, "dump")?;
+        Some(Self::parse_dump(node, &answer))
+    }
+
+    /// Many writes at once to one node. `name` makes their keys and values unique.
+    pub fn write_burst(
+        &self,
+        node: usize,
+        name: &str,
+    ) -> Vec<Op> {
+        let write = |writer: usize| -> Vec<Op> {
+            (0..50)
+                .map(|n| {
+                    let id = format!("{name}/{writer}/{n}");
+                    put(self, node, format!("{BURST_PREFIX}{id}"), id)
+                })
+                .collect()
+        };
+        thread::scope(|scope| {
+            let writers: Vec<_> = (0..8).map(|w| scope.spawn(move || write(w))).collect();
+            writers.into_iter().flat_map(|writer| writer.join().unwrap()).collect()
+        })
+    }
+
+    /// What the node that leads after `old` was killed reads first. See `read_as_new_leader`.
+    pub fn first_read_of_new_leader(
+        &self,
+        old: usize,
+    ) -> Dump {
+        wait_for("a new leader to read", || {
+            let ask = |node: usize| {
+                let answer = self.request(
+                    node,
+                    &format!("read-as-new-leader {} {}", old + 1, node + 1),
+                )?;
+                (answer != "follower").then(|| Self::parse_dump(node, &answer).1)
+            };
+            // Both at once: each answers only after the election.
+            thread::scope(|scope| {
+                let asked: Vec<_> = (0..NODES)
+                    .filter(|node| *node != old)
+                    .map(|node| scope.spawn(move || ask(node)))
+                    .collect();
+                asked.into_iter().find_map(|thread| thread.join().unwrap())
+            })
+        })
+    }
+
+    fn parse_dump(
+        node: usize,
+        answer: &str,
+    ) -> (u64, Dump) {
         let mut parts = answer.split(' ');
         assert_eq!(parts.next(), Some("dump"), "node {}: {answer}", node + 1);
         let applied = parts.next().unwrap().parse().unwrap();
@@ -452,7 +538,7 @@ impl Cluster {
             .map(|entry| entry.split_once('=').expect("key=value"))
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect();
-        Some((applied, entries))
+        (applied, entries)
     }
 
     /// How often `text` appears in the logs of one node, over all its starts.

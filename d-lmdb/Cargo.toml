@@ -16,7 +16,7 @@ d-engine = { git = "https://github.com/DEventLab/d-engine", branch = "main", def
 heed = "0.20"
 bytes = "1"
 prost = "0.13"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 async-trait = "0.1"
 thiserror = "1.0"
 tracing = "0.1"

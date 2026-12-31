@@ -10,6 +10,7 @@ use d_engine::LeaderInfo;
 use d_engine::MembershipSnapshot;
 use d_engine::RaftNodeConfig;
 use d_engine::ScanResult;
+use tokio::sync::watch;
 
 use crate::Error;
 use crate::Result;
@@ -422,6 +423,58 @@ impl DLmdb {
     /// Check if current node is leader or not.
     pub fn is_leader(&self) -> bool {
         self.inner.is_leader()
+    }
+
+    /// Tells you when the leader changes, so you do not have to call
+    /// [`is_leader`](Self::is_leader) again and again. Works on every node.
+    ///
+    /// The value is the current leader, or `None` while there is none. `changed()` sleeps until the
+    /// value changes. It returns an error when the node was closed.
+    ///
+    /// Compare the `term`, not only the `leader_id`. You only see the latest value. If this node
+    /// loses the lead and wins it again before you look, only the `term` is different, and another
+    /// node may have written in between.
+    ///
+    /// When this node becomes the leader, call [`get_linearizable`](Self::get_linearizable) once
+    /// for any key before you use [`scan_prefix`](Self::scan_prefix). The scan then shows every
+    /// write that an earlier leader has acknowledged.
+    ///
+    /// ```rust,no_run
+    /// # async fn example(db: d_lmdb::DLmdb) {
+    /// const MY_NODE_ID: u32 = 1; // `node_id` in the config file of this node
+    ///
+    /// let mut leader = db.watch_leader();
+    /// tokio::spawn(async move {
+    ///     let mut working_in_term = None;
+    ///     loop {
+    ///         let current = *leader.borrow_and_update();
+    ///         let my_term = current.filter(|l| l.leader_id == MY_NODE_ID).map(|l| l.term);
+    ///         if my_term != working_in_term {
+    ///             if working_in_term.is_some() {
+    ///                 println!("stop the job");
+    ///             }
+    ///             if my_term.is_some() {
+    ///                 println!("read the data again, then start the job");
+    ///             }
+    ///             working_in_term = my_term;
+    ///         }
+    ///         if leader.changed().await.is_err() {
+    ///             println!("the node was closed: stop the job");
+    ///             break;
+    ///         }
+    ///     }
+    /// });
+    /// # }
+    /// ```
+    ///
+    /// # What it does not tell you
+    ///
+    /// - **That the old leader has stopped its job.** It can learn of the change later, so for a
+    ///   short time two nodes may run the job. Save results with
+    ///   [`compare_and_swap`](Self::compare_and_swap), so that only one of them counts.
+    /// - **That this node stopped because of an error.** The value then stays as it was.
+    pub fn watch_leader(&self) -> watch::Receiver<Option<LeaderInfo>> {
+        self.inner.leader_change_notifier()
     }
 
     /// Returns a snapshot of the current cluster membership.

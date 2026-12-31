@@ -69,6 +69,10 @@ let mut watcher = db.watch(b"config")?;                     // one key
 let mut watcher = db.watch_prefix(b"/tasks/")?;             // must start and end with '/'
 while let Some(event) = watcher.recv().await? { /* Put, Delete, Canceled or Progress */ }
 
+// Leader — get told when it changes, on any node
+let mut leader = db.watch_leader();                         // holds Option<LeaderInfo>
+leader.changed().await?;                                    // returns an error when the node was closed
+
 // Cluster / lifecycle
 db.leader();           // Option<LeaderInfo>
 db.is_leader();        // bool
@@ -99,6 +103,22 @@ A watch can miss changes without telling you, for example when a node was offlin
 You are not told when a key expires.
 
 See the documentation of `Watcher` for a complete example.
+
+## Run a job only on the leader
+
+`watch_leader()` tells you when the leader changes, so you do not have to call `is_leader()` again and again.
+
+1. Look at the current value. If this node leads, read your data again and start the job. If not, stop it.
+2. Wait for `changed()`, then do step 1 again. Compare the `term`, not only the `leader_id`: this node may have lost the lead and won it again.
+3. If `changed()` returns an error, the node was closed. Stop the job.
+
+To read your data as the new leader, call `get_linearizable` once for any key, then scan. The scan then shows every write that an earlier leader has acknowledged.
+
+For a short time after a change, two nodes may run the job, because the old leader can learn of the change later. Save results with `compare_and_swap`, so that only one of them counts.
+
+If a node stops because of an error, it is not told. The other nodes still choose a new leader and are told.
+
+See the documentation of `watch_leader` for a complete example.
 
 ## Architecture
 
