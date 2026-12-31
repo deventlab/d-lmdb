@@ -24,8 +24,12 @@ pub enum Error {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 
-    /// The supplied key exceeds the 512-byte limit.
-    #[error("key too large: {0} bytes (max 512)")]
+    /// The key is empty.
+    #[error("key must not be empty")]
+    EmptyKey,
+
+    /// The key is too long. The limit is `max_key_bytes`, 511 by default.
+    #[error("key too large: {0} bytes")]
     KeyTooLarge(usize),
 
     /// The supplied value exceeds the 1MB limit.

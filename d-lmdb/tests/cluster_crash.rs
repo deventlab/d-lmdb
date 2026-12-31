@@ -18,6 +18,7 @@ use std::time::SystemTime;
 use cluster::Cluster;
 use cluster::DEFAULT_LOG_MB;
 use cluster::NODES;
+use cluster::Ports;
 use cluster::SNAPSHOT_EVERY;
 use cluster::Work;
 use cluster::Writers;
@@ -334,6 +335,17 @@ fn rounds(default: u64) -> u64 {
 fn env_number(name: &str) -> Option<u64> {
     let value = std::env::var(name).ok()?;
     Some(value.parse().unwrap_or_else(|_| panic!("{name} must be a number, got {value}")))
+}
+
+// ---- the harness itself -----------------------------------------------------
+
+/// A killed node does not listen. Another cluster must still not get its port: nodes of two
+/// clusters would then talk to each other.
+#[test]
+fn test_ports_claim_while_no_node_listens_never_shared() {
+    let first = Ports::claim(0);
+    let second = Ports::claim(0);
+    assert!(first.nodes.iter().all(|port| !second.nodes.contains(port)));
 }
 
 // ---- the check itself -------------------------------------------------------

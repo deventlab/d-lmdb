@@ -1,4 +1,5 @@
 use super::DLmdbConfig;
+use super::LMDB_MAX_KEY_BYTES;
 
 const MIB: usize = 1024 * 1024;
 
@@ -31,4 +32,21 @@ fn test_config_raft_log_size_not_set_is_one_gib() {
 #[test]
 fn test_config_raft_log_size_zero_is_rejected() {
     assert!(load("raft_log_size_mb = 0").is_err());
+}
+
+#[test]
+fn test_config_max_key_bytes_not_set_is_lmdb_limit() {
+    assert_eq!(load("").unwrap().max_key_bytes, LMDB_MAX_KEY_BYTES);
+    assert_eq!(DLmdbConfig::new("data").max_key_bytes, LMDB_MAX_KEY_BYTES);
+}
+
+/// A larger limit would let in keys that LMDB cannot store.
+#[test]
+fn test_config_max_key_bytes_outside_lmdb_limit_is_rejected() {
+    assert_eq!(load("max_key_bytes = 1").unwrap().max_key_bytes, 1);
+    assert_eq!(load("max_key_bytes = 511").unwrap().max_key_bytes, 511);
+    for bad in [0, 512] {
+        let error = load(&format!("max_key_bytes = {bad}")).err().expect("rejected");
+        assert!(error.to_string().contains("max_key_bytes"), "{error}");
+    }
 }

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use d_engine::ApplyEntry;
+use d_engine::BatchOp;
 use d_engine::Command;
 use d_engine::Error as EngineError;
 use d_engine::StateMachine;
@@ -12,6 +13,7 @@ use d_engine::state_machine_test::copy_storage_dir;
 use tempfile::TempDir;
 
 use crate::config::DLmdbConfig;
+use crate::config::LMDB_MAX_KEY_BYTES;
 use crate::state_machine::LmdbStateMachine;
 
 struct LmdbStateMachineBuilder {
@@ -462,4 +464,78 @@ async fn test_apply_snapshot_from_file_closes_snapshot_env() {
         heed::env_closing_event(&canonical).is_none(),
         "the snapshot env at {canonical:?} is still open after the install"
     );
+}
+
+// ── Entries that LMDB cannot store ───────────────────────────────────────────
+
+#[tokio::test]
+async fn test_lmdb_max_key_bytes_matches_lmdb() {
+    let (sm, _tmp) = make_sm().await;
+    assert_eq!(sm.reader.env.max_key_size(), LMDB_MAX_KEY_BYTES);
+}
+
+/// Every node must skip the same entries, and still apply the ones around them.
+#[tokio::test]
+async fn test_apply_chunk_invalid_key_skips_only_that_entry() {
+    let long = [b'k'; LMDB_MAX_KEY_BYTES + 1];
+    let insert = |key: &[u8]| BatchOp::Insert {
+        key: Bytes::copy_from_slice(key),
+        value: Bytes::from_static(b"v"),
+    };
+    let delete = |key: &[u8]| BatchOp::Delete {
+        key: Bytes::copy_from_slice(key),
+    };
+    let delete_empty = ApplyEntry {
+        index: 2,
+        term: 1,
+        command: Command::Delete { key: Bytes::new() },
+    };
+    let invalid = [
+        insert_entry(2, b"", b"v".to_vec()),
+        insert_entry(2, &long, b"v".to_vec()),
+        delete_empty,
+        cas_entry(2, b"", None, b"v"),
+        cas_entry(2, &long, None, b"v"),
+        batch_entry(2, vec![insert(b"in-batch"), insert(b"")]),
+        batch_entry(2, vec![insert(b"in-batch"), insert(&long)]),
+        batch_entry(2, vec![insert(b"in-batch"), delete(b"")]),
+    ];
+
+    for entry in invalid {
+        let command = format!("{:?}", entry.command);
+        let (sm, _tmp) = make_sm().await;
+        let results = sm
+            .apply_chunk(&[
+                insert_entry(1, b"before", b"v".to_vec()),
+                entry,
+                insert_entry(3, b"after", b"v".to_vec()),
+            ])
+            .await
+            .unwrap_or_else(|e| panic!("{command}: {e}"));
+
+        let succeeded: Vec<bool> = results.iter().map(|r| r.succeeded).collect();
+        assert_eq!(succeeded, [true, false, true], "{command}");
+        assert!(sm.get(b"before").unwrap().is_some(), "{command}");
+        assert!(sm.get(b"after").unwrap().is_some(), "{command}");
+        assert!(sm.get(b"in-batch").unwrap().is_none(), "{command}");
+        assert_eq!(sm.last_applied().index, 3, "{command}");
+    }
+}
+
+/// Older versions apply these, so skipping them would make nodes differ.
+#[tokio::test]
+async fn test_apply_chunk_delete_of_too_long_key_still_applies_batch() {
+    let (sm, _tmp) = make_sm().await;
+    let ops = vec![
+        BatchOp::Insert {
+            key: Bytes::from_static(b"k"),
+            value: Bytes::from_static(b"v"),
+        },
+        BatchOp::Delete {
+            key: Bytes::from(vec![b'k'; LMDB_MAX_KEY_BYTES + 1]),
+        },
+    ];
+    let results = sm.apply_chunk(&[batch_entry(1, ops)]).await.unwrap();
+    assert!(results[0].succeeded);
+    assert!(sm.get(b"k").unwrap().is_some());
 }

@@ -219,7 +219,7 @@ pub struct Kills {
 
 pub struct Cluster {
     root: Option<TempDir>,
-    ports: Vec<u16>,
+    ports: Ports,
     snapshot_every: usize,
     slots: [RwLock<Option<Arc<Process>>>; NODES],
     starts: [AtomicUsize; NODES],
@@ -249,7 +249,7 @@ impl Cluster {
     ) -> Self {
         let cluster = Self {
             root: Some(TempDir::new().unwrap()),
-            ports: free_ports(),
+            ports: Ports::claim(std::process::id() as usize),
             snapshot_every,
             slots: Default::default(),
             starts: Default::default(),
@@ -271,7 +271,7 @@ impl Cluster {
     ) {
         let members: Vec<String> = (1..=NODES)
             .map(|id| {
-                let port = self.ports[id - 1];
+                let port = self.ports.nodes[id - 1];
                 format!("{{ id = {id}, address = \"127.0.0.1:{port}\", role = 1, status = 3 }}")
             })
             .collect();
@@ -283,7 +283,7 @@ impl Cluster {
              [raft]\ngeneral_raft_timeout_duration_in_ms = 1000\n\n\
              [raft.snapshot]\nmax_log_entries_before_snapshot = {}\n\
              retained_log_entries = 10\n",
-            self.ports[node],
+            self.ports.nodes[node],
             members.join(", "),
             self.path(format!("data-{id}")),
             self.snapshot_every,
@@ -390,6 +390,20 @@ impl Cluster {
         (0..NODES).for_each(|node| self.wait_caught_up(node));
     }
 
+    /// Waiting for a node that has stopped by itself is useless: fail at once and say so.
+    fn assert_not_stopped(
+        &self,
+        node: usize,
+    ) {
+        let process = self.slots[node].read().unwrap().clone().expect("node is running");
+        let status = process.child.lock().unwrap().try_wait().unwrap();
+        assert!(
+            status.is_none(),
+            "node {} stopped by itself: {status:?}",
+            node + 1
+        );
+    }
+
     /// Waits until `node` has applied everything the other nodes have applied by now.
     pub fn wait_caught_up(
         &self,
@@ -402,6 +416,7 @@ impl Cluster {
             .max()
             .expect("another node is running");
         wait_for(&format!("node {} to reach {target}", node + 1), || {
+            self.assert_not_stopped(node);
             self.status(node).filter(|s| s.applied >= target)
         });
     }
@@ -409,6 +424,7 @@ impl Cluster {
     /// The content of all nodes, once they have applied the same entries. No writer may run.
     pub fn converged_dumps(&self) -> Vec<Dump> {
         wait_for("all nodes to be at the same position", || {
+            (0..NODES).for_each(|node| self.assert_not_stopped(node));
             let status: Option<Vec<u64>> =
                 (0..NODES).map(|n| Some(self.status(n)?.applied)).collect();
             let status = status?;
@@ -504,6 +520,15 @@ impl Drop for Cluster {
         if thread::panicking() {
             let path = self.root.take().unwrap().keep();
             eprintln!("node data and logs kept in {}", path.display());
+            // CI does not keep these files, so print what is needed to find the cause.
+            for node in 0..NODES {
+                let start = self.starts[node].load(Ordering::SeqCst).saturating_sub(1);
+                let name = format!("node-{}-{start}.log", node + 1);
+                let log = std::fs::read_to_string(path.join(&name)).unwrap_or_default();
+                let lines: Vec<&str> = log.lines().collect();
+                let last = lines[lines.len().saturating_sub(100)..].join("\n");
+                eprintln!("---- last lines of {name} ----\n{last}");
+            }
         }
     }
 }
@@ -523,27 +548,34 @@ pub fn wait_for<T>(
     }
 }
 
-/// Free ports below the range the OS uses for outgoing connections. Otherwise a connection could
-/// take the port of a killed node before it restarts.
-fn free_ports() -> Vec<u16> {
-    // Test processes, and tests in one process, run side by side: each starts at its own port.
-    static CLUSTERS: AtomicUsize = AtomicUsize::new(0);
-    let cluster = CLUSTERS.fetch_add(1, Ordering::SeqCst);
-    assert!(
-        cluster < 13,
-        "a test process has 40 ports, 3 for each cluster"
-    );
-    let first = 20_000 + (std::process::id() % 300) as u16 * 40 + (cluster * NODES) as u16;
-    let mut ports = Vec::new();
-    for port in first..first + 5_000 {
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            ports.push(port);
-        }
-        if ports.len() == NODES {
-            return ports;
-        }
+/// The ports of one cluster. No other cluster gets them while this value lives, not even the port
+/// of a killed node.
+pub struct Ports {
+    pub nodes: [u16; NODES],
+    /// Keeps the first port of the block in use, which marks the whole block as taken.
+    _guard: TcpListener,
+}
+
+impl Ports {
+    /// Takes the first free block, starting the search at block number `start`.
+    pub fn claim(start: usize) -> Self {
+        // Below the ports the OS uses for outgoing connections. Otherwise a connection could take
+        // the port of a killed node before it restarts.
+        const FIRST_PORT: usize = 20_000;
+        const BLOCKS: usize = 3_000;
+        let bind = |port: u16| TcpListener::bind(("127.0.0.1", port));
+        (0..BLOCKS)
+            .find_map(|n| {
+                let first = (FIRST_PORT + (start + n) % BLOCKS * (NODES + 1)) as u16;
+                let guard = bind(first).ok()?;
+                let nodes = std::array::from_fn(|node| first + 1 + node as u16);
+                nodes.iter().all(|port| bind(*port).is_ok()).then_some(Self {
+                    nodes,
+                    _guard: guard,
+                })
+            })
+            .expect("a free block of ports")
     }
-    panic!("no free ports from {first}");
 }
 
 // ---- writers ----------------------------------------------------------------

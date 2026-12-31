@@ -127,6 +127,22 @@ async fn delete(
     app.clone().oneshot(req).await.unwrap().status()
 }
 
+/// One such request used to stop the whole cluster.
+#[tokio::test]
+async fn test_put_and_delete_too_long_key_return_400_and_node_keeps_working() {
+    let (_tmp, app) = setup().await;
+    let long = "k".repeat(512);
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/kv/{long}"))
+        .body(Body::from("v"))
+        .unwrap();
+    let status = app.clone().oneshot(req).await.unwrap().status();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(delete(&app, &long).await, StatusCode::BAD_REQUEST);
+    put(&app, &"k".repeat(511), "v").await;
+}
+
 // ── PUT ──────────────────────────────────────────────────────────────────────
 
 #[tokio::test]

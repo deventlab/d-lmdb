@@ -136,4 +136,5 @@ data_dir/
 - If no leader is elected yet, writes block until `wait_ready()` completes or timeout.
 - If the leader is unreachable, `put()`/`delete()` return an error — the caller must retry.
 - If the Raft log is full, the node stops and writes return an error. Raise `raft_log_size_mb` in `[lmdb]` (default 1024) and restart the process; acknowledged writes are kept.
+- A key must be 1 to 511 bytes, and a value at most 1 MiB by default. Other writes return an error and change nothing. You can lower the key limit with `max_key_bytes`, or change the value limit with `max_value_bytes`, in `[lmdb]`.
 - Reads never fail due to leader unavailability (they bypass Raft entirely).
