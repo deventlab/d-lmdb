@@ -12,7 +12,7 @@ listen_address = "0.0.0.0:9081"
 db_root_dir = "/data/raft"
 log_dir = "/data/logs"
 
-[lmdb]
+[dlmdb]
 data_dir = "/data/lmdb"
 map_size_gb = 1
 

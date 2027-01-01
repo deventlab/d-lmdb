@@ -7,6 +7,6 @@ initial_cluster = [
     { id = 3, address = "0.0.0.0:9083", role = 1, status = 3 },
 ]
 
-[lmdb]
+[dlmdb]
 data_dir = "./data/1"
 map_size_gb = 10

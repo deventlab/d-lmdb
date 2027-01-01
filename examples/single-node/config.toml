@@ -2,6 +2,6 @@
 node_id = 1
 listen_address = "0.0.0.0:9081"
 
-[lmdb]
+[dlmdb]
 data_dir = "./data"
 map_size_gb = 10

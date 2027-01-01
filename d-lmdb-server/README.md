@@ -109,10 +109,12 @@ db_root_dir = "/data/raft"
 log_dir = "/data/logs"
 # initial_cluster = [...]   # required for multi-node; see compose/node1/config.toml
 
-[lmdb]
+[dlmdb]
 data_dir = "/data/lmdb"
 map_size_gb = 10
 raft_log_size_mb = 1024
+save_interval_ms = 100
+max_write_buffer_mb = 32
 
 [http]
 listen_address = "0.0.0.0:8080"
@@ -122,6 +124,15 @@ listen_address = "0.0.0.0:8080"
 snapshot, by default every 10,000 entries, so large values need more space. A
 node whose log is full stops and keeps its data: raise the value and restart it.
 Nodes with the same settings fill up together, so raise it on all of them.
+
+Applied writes wait in memory for up to `save_interval_ms` before they are saved
+to LMDB, or less when many are waiting. A longer time means fewer disk flushes,
+but a slower restart after a crash. No acknowledged write is lost: the Raft log
+already has it.
+
+When `max_write_buffer_mb` of writes are waiting, new writes wait too. The node
+can use several times this memory, most of all with many small writes to random
+keys. Lower it if memory is short. Each node can use its own values.
 
 Path via `d-lmdb-server serve --config <path>`, or the `CONFIG` env var
 (what Docker uses). `d-lmdb-server healthcheck` probes `/status`.

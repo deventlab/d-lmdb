@@ -314,7 +314,7 @@ impl Cluster {
         let config = format!(
             "[cluster]\nnode_id = {id}\nlisten_address = \"127.0.0.1:{}\"\n\
              initial_cluster = [{}]\n\n\
-             [lmdb]\ndata_dir = {:?}\nmap_size_gb = 1\nraft_log_size_mb = {log_mb}\n\n\
+             [dlmdb]\ndata_dir = {:?}\nmap_size_gb = 1\nraft_log_size_mb = {log_mb}\n\n\
              [raft]\ngeneral_raft_timeout_duration_in_ms = 1000\n\n\
              [raft.snapshot]\nmax_log_entries_before_snapshot = {}\n\
              retained_log_entries = 10\n",
@@ -578,7 +578,7 @@ impl Cluster {
         std::fs::read_to_string(log)
             .unwrap()
             .lines()
-            .any(|line| line.contains("persist_entries failed") && line.contains("MapFull"))
+            .any(|line| line.contains("WAL fsync failed") && line.contains("MapFull"))
     }
 
     pub fn report(&self) -> String {
