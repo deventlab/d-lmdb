@@ -89,6 +89,13 @@ d-lmdb exposes the tradeoff explicitly:
 | `get(key)`              | Eventual     | Default — local read, may lag the leader by replication delay |
 | `get_linearizable(key)` | Linearizable | When you need read-your-writes after a concurrent write       |
 
+## TTL and clocks
+
+TTL uses the system clock. Keep the clocks of all nodes in sync, for example with NTP.
+If a clock is wrong, keys can expire too early or too late. Keys without a TTL are not affected.
+
+Reads do not return expired keys. Later writes that store a value remove them from disk; a `delete` does not.
+
 ## Watch
 
 A watch tells you that a key changed, so you do not have to scan all the time.

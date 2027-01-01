@@ -99,10 +99,10 @@ impl fmt::Debug for Watcher {
     }
 }
 
-/// Removes the stored header from the value. Only `Put` carries a value.
+/// Removes the headers from the value. Only `Put` carries a value.
 fn decode_event(mut event: WatchEvent) -> Result<WatchEvent> {
     if event.event_type == WatchEventType::Put {
-        let payload = match Value::decode(&event.value) {
+        let payload = match Value::decode(Value::split_write_time(&event.value).1) {
             Ok(Value::Raw(payload) | Value::Ttl { payload, .. }) => event.value.slice_ref(payload),
             Err(()) => return Err(Error::Storage("corrupt value: invalid tag byte".into())),
         };

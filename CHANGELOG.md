@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+---
+
+## [v0.3.0] - 2026-XX-XX
+
+### Upgrading from v0.2.0
+
+- **No rolling upgrade.** Stop all nodes, upgrade them, then start them again. See [MIGRATION_GUIDE.md](./MIGRATION_GUIDE.md#upgrading-to-v030).
+- **Check `max_key_bytes`.** A value of 0 or over 511 now stops the node at startup.
+
+### Fixed
+
+- **Nodes could store different data after a key expired** (#16). A read deleted the expired key on one node only, so a later `put_if_absent` could succeed there and fail on the others. All nodes now use the time of the write to decide whether a key has expired.
+- **`put_if_absent` and `compare_and_swap` with TTL keys** (#16): an expired key now counts as absent, and a key that has not expired can be swapped by its value.
+- **Expired keys that nobody read stayed on disk** (#16). Each write that stores a value now removes up to 100 of them; a `delete` removes none.
+- **An invalid key could stop the whole cluster** (#30). Empty keys and keys over 511 bytes now return an error.
+
+### Added
+
+- **Watch a key or a prefix** (#27): `watch` and `watch_prefix`.
+- **Know when the leader changes** (#29): `watch_leader`.
+- **Raft log size** (#25): `raft_log_size_mb` in `[lmdb]`, default 1024.
+
+### Breaking changes
+
+- `max_key_bytes` must be 1 to 511 (#30).
+- An empty key returns the new error `Error::EmptyKey` (#30).
+- Reads no longer remove expired keys, so `len()` counts them until a later write that stores a value removes them (#16).

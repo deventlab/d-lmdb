@@ -23,6 +23,7 @@ use heed::Database;
 use heed::Env;
 use heed::EnvFlags;
 use heed::EnvOpenOptions;
+use heed::RwTxn;
 use heed::types::Bytes as LmdbBytes;
 use tracing::error;
 use tracing::info;
@@ -30,8 +31,10 @@ use tracing::warn;
 
 use crate::config::DLmdbConfig;
 use crate::config::LMDB_MAX_KEY_BYTES;
+use crate::kv_table::DB_KV;
+use crate::kv_table::KvTable;
+use crate::wire::Value;
 
-const DB_KV: &str = "kv";
 const DB_META: &str = "meta";
 
 const META_LAST_APPLIED_INDEX: &str = "last_applied_index";
@@ -49,6 +52,8 @@ pub(crate) struct LmdbReader {
 #[derive(Debug)]
 pub(crate) struct LmdbStateMachine {
     reader: LmdbReader,
+    /// All changes to the data go through this table.
+    kv: KvTable,
     /// Set by `close()`. Once set, every read and write through the engine returns an error.
     closed: AtomicBool,
 
@@ -80,10 +85,9 @@ impl LmdbStateMachine {
             EnvOpenOptions::new().map_size(config.map_size_gb).max_dbs(3).open(&data_dir)?
         };
 
-        let (kv_db, meta_db, last_applied_index, last_applied_term) = {
+        let (kv, meta_db, last_applied_index, last_applied_term) = {
             let mut wtxn = env.write_txn()?;
-            let kv_db: Database<LmdbBytes, LmdbBytes> =
-                env.create_database(&mut wtxn, Some(DB_KV))?;
+            let kv = KvTable::open(&env, &mut wtxn)?;
             let meta_db: Database<heed::types::Str, LmdbBytes> =
                 env.create_database(&mut wtxn, Some(DB_META))?;
 
@@ -92,7 +96,7 @@ impl LmdbStateMachine {
             let term = meta_db.get(&wtxn, META_LAST_APPLIED_TERM)?.map(u64_from_bytes).unwrap_or(0);
 
             wtxn.commit()?;
-            (kv_db, meta_db, index, term)
+            (kv, meta_db, index, term)
         };
 
         info!(
@@ -105,9 +109,10 @@ impl LmdbStateMachine {
         Ok(Self {
             reader: LmdbReader {
                 env,
-                kv_db,
+                kv_db: kv.values(),
                 meta_db,
             },
+            kv,
             closed: AtomicBool::new(false),
             last_applied_index: AtomicU64::new(last_applied_index),
             last_applied_term: AtomicU64::new(last_applied_term),
@@ -157,6 +162,49 @@ impl LmdbStateMachine {
 }
 
 impl LmdbStateMachine {
+    /// Returns `false` if a compare-and-swap did not match.
+    ///
+    /// The result may depend only on the stored data and the entry, never on the clock of this
+    /// node. Otherwise the nodes would store different data.
+    fn apply_command(
+        &self,
+        wtxn: &mut RwTxn,
+        command: &Command,
+    ) -> heed::Result<bool> {
+        if let Some(written_at) = write_time(command) {
+            self.kv.remove_expired(wtxn, written_at)?;
+        }
+        match command {
+            Command::Insert { key, value } => {
+                self.kv.put(wtxn, key, Value::split_write_time(value).1)?;
+            }
+            Command::Delete { key } => self.kv.delete(wtxn, key)?,
+            Command::CompareAndSwap {
+                key,
+                expected,
+                value,
+            } => {
+                let (written_at, value) = Value::split_write_time(value);
+                if !swap_matches(self.kv.get(wtxn, key)?, expected.as_deref(), written_at) {
+                    return Ok(false);
+                }
+                self.kv.put(wtxn, key, value)?;
+            }
+            Command::Batch { ops } => {
+                for op in ops {
+                    match op {
+                        BatchOp::Insert { key, value } => {
+                            self.kv.put(wtxn, key, Value::split_write_time(value).1)?;
+                        }
+                        BatchOp::Delete { key } => self.kv.delete(wtxn, key)?,
+                    }
+                }
+            }
+            Command::Noop => {}
+        }
+        Ok(true)
+    }
+
     /// Opens a snapshot directory read-only and without a lock file, runs `f`, and closes the env
     /// on every path. heed keeps every opened env in a process-wide registry, so dropping the
     /// handle does not close it: the file and its memory map would stay open until the process
@@ -208,7 +256,7 @@ impl LmdbStateMachine {
     // Takes owned/copied handles so it can be moved into spawn_blocking without borrowing self.
     fn restore_blocking(
         env: Env,
-        kv_db: Database<LmdbBytes, LmdbBytes>,
+        kv: KvTable,
         meta_db: Database<heed::types::Str, LmdbBytes>,
         map_size: usize,
         metadata: SnapshotMetadata,
@@ -223,11 +271,11 @@ impl LmdbStateMachine {
 
             // Clear current KV and copy from snapshot in a single write txn.
             let mut wtxn = env.write_txn().map_err(io::Error::other)?;
-            kv_db.clear(&mut wtxn).map_err(io::Error::other)?;
+            kv.clear(&mut wtxn).map_err(io::Error::other)?;
 
             for item in snap_kv.iter(&snap_rtxn).map_err(io::Error::other)? {
                 let (k, v) = item.map_err(io::Error::other)?;
-                kv_db.put(&mut wtxn, k, v).map_err(io::Error::other)?;
+                kv.put(&mut wtxn, k, v).map_err(io::Error::other)?;
             }
 
             // Persist last_applied inside the same write txn — atomic with the data restore.
@@ -268,6 +316,38 @@ fn has_valid_keys(command: &Command) -> bool {
         }),
         Command::Noop => true,
     }
+}
+
+/// When the leader received this write. Deletes carry no time.
+fn write_time(command: &Command) -> Option<u64> {
+    match command {
+        Command::Insert { value, .. } | Command::CompareAndSwap { value, .. } => {
+            Value::split_write_time(value).0
+        }
+        Command::Batch { ops } => ops.iter().find_map(|op| match op {
+            BatchOp::Insert { value, .. } => Value::split_write_time(value).0,
+            BatchOp::Delete { .. } => None,
+        }),
+        Command::Delete { .. } | Command::Noop => None,
+    }
+}
+
+/// Compares the values the caller sees: an expired key does not exist, and the expiry time is not
+/// part of the value. Entries without a write time are compared byte for byte.
+fn swap_matches(
+    stored: Option<&[u8]>,
+    expected: Option<&[u8]>,
+    written_at: Option<u64>,
+) -> bool {
+    let Some(written_at) = written_at else {
+        return stored == expected;
+    };
+    let visible = |encoded| match Value::decode(encoded) {
+        Ok(Value::Ttl { expires_at, .. }) if expires_at <= written_at => None,
+        Ok(Value::Raw(payload) | Value::Ttl { payload, .. }) => Some(payload),
+        Err(()) => Some(encoded),
+    };
+    stored.and_then(visible) == expected.and_then(visible)
 }
 
 impl Drop for LmdbStateMachine {
@@ -324,27 +404,6 @@ impl LmdbReader {
                 Ok(value.map(Bytes::copy_from_slice))
             })
             .collect()
-    }
-
-    /// Physically remove `key` from local LMDB storage. Does NOT go through Raft.
-    ///
-    /// The one write on the reader, kept until #16 removes this local delete.
-    ///
-    /// Safe without consensus: whether a key is expired is decided by `expires_at`,
-    /// which is already Raft-replicated and identical on every node. Physically
-    /// deleting the bytes is pure local housekeeping/space reclamation — it doesn't
-    /// change what any node reports for this key, since every node independently
-    /// enforces the same expiry check on read regardless of whether the underlying
-    /// bytes have been swept yet. Callers (db.rs) invoke this synchronously after
-    /// deciding a value has expired.
-    pub(crate) fn delete_local(
-        &self,
-        key: &[u8],
-    ) -> io::Result<()> {
-        let mut wtxn = self.env.write_txn().map_err(lmdb_err)?;
-        self.kv_db.delete(&mut wtxn, key).map_err(lmdb_err)?;
-        wtxn.commit().map_err(lmdb_err)?;
-        Ok(())
     }
 
     /// LMDB rejects a zero-length key as a range bound (MDB_BAD_VALSIZE). Every
@@ -550,64 +609,16 @@ impl StateMachine for LmdbStateMachine {
         let mut highest: Option<LogId> = None;
 
         for entry in chunk {
-            let result = match &entry.command {
-                command if !has_valid_keys(command) => {
-                    warn!(index = entry.index, "Skipped an entry with an invalid key");
-                    ApplyResult::failure(entry.index)
-                }
-                Command::Insert { key, value } => {
-                    self.reader
-                        .kv_db
-                        .put(&mut wtxn, key.as_ref(), value.as_ref())
-                        .map_err(io::Error::other)?;
-                    ApplyResult::success(entry.index)
-                }
-                Command::Delete { key } => {
-                    self.reader.kv_db.delete(&mut wtxn, key.as_ref()).map_err(io::Error::other)?;
-                    ApplyResult::success(entry.index)
-                }
-                Command::CompareAndSwap {
-                    key,
-                    expected,
-                    value,
-                } => {
-                    let current =
-                        self.reader.kv_db.get(&wtxn, key.as_ref()).map_err(io::Error::other)?;
-                    let matches = match (current, expected) {
-                        (None, None) => true,
-                        (Some(c), Some(e)) => c == e.as_ref(),
-                        _ => false,
-                    };
-                    if matches {
-                        self.reader
-                            .kv_db
-                            .put(&mut wtxn, key.as_ref(), value.as_ref())
-                            .map_err(io::Error::other)?;
-                        ApplyResult::success(entry.index)
-                    } else {
-                        ApplyResult::failure(entry.index)
-                    }
-                }
-                Command::Batch { ops } => {
-                    for op in ops {
-                        match op {
-                            BatchOp::Insert { key, value } => {
-                                self.reader
-                                    .kv_db
-                                    .put(&mut wtxn, key.as_ref(), value.as_ref())
-                                    .map_err(io::Error::other)?;
-                            }
-                            BatchOp::Delete { key } => {
-                                self.reader
-                                    .kv_db
-                                    .delete(&mut wtxn, key.as_ref())
-                                    .map_err(io::Error::other)?;
-                            }
-                        }
-                    }
-                    ApplyResult::success(entry.index)
-                }
-                Command::Noop => ApplyResult::success(entry.index),
+            let applied = if has_valid_keys(&entry.command) {
+                self.apply_command(&mut wtxn, &entry.command).map_err(lmdb_err)?
+            } else {
+                warn!(index = entry.index, "Skipped an entry with an invalid key");
+                false
+            };
+            let result = if applied {
+                ApplyResult::success(entry.index)
+            } else {
+                ApplyResult::failure(entry.index)
             };
 
             results.push(result);
@@ -668,11 +679,11 @@ impl StateMachine for LmdbStateMachine {
     ) -> io::Result<()> {
         let result = tokio::task::spawn_blocking({
             let env = self.reader.env.clone();
-            let kv_db = self.reader.kv_db;
+            let kv = self.kv;
             let meta_db = self.reader.meta_db;
             let map_size = self.map_size;
             let metadata = metadata.clone();
-            move || Self::restore_blocking(env, kv_db, meta_db, map_size, metadata, snapshot_path)
+            move || Self::restore_blocking(env, kv, meta_db, map_size, metadata, snapshot_path)
         })
         .await
         .map_err(io::Error::other)?;

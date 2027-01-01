@@ -217,7 +217,7 @@ async fn delete_works_for_keys_over_a_lowered_limit() {
     db.close().await.unwrap();
 }
 
-// ── TTL semantics (owned entirely by db.rs — LmdbStateMachine never sees TTL) ──
+// ── TTL semantics ──
 
 #[tokio::test]
 async fn put_with_ttl_returns_value_before_expiry() {
@@ -244,10 +244,11 @@ async fn put_with_ttl_expires_and_is_physically_removed() {
     let val = db.get(b"session:1").unwrap();
     assert_eq!(val, None);
 
-    // get() must have triggered delete_local — confirm the key is physically
-    // gone (len() == 0), not just logically expired but still sitting in LMDB.
+    // A read does not delete; the next write does. Confirm the key is physically
+    // gone, not just logically expired but still sitting in LMDB.
     assert!(!db.exists(b"session:1").unwrap());
-    assert_eq!(db.len(), 0);
+    db.put(b"other", b"v").await.unwrap();
+    assert_eq!(db.len(), 1);
 
     db.close().await.unwrap();
 }

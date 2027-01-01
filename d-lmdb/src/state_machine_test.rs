@@ -10,11 +10,15 @@ use d_engine::StateMachine;
 use d_engine::state_machine_test::StateMachineBuilder;
 use d_engine::state_machine_test::StateMachineTestSuite;
 use d_engine::state_machine_test::copy_storage_dir;
+use heed::EnvOpenOptions;
+use heed::types::Bytes as LmdbBytes;
 use tempfile::TempDir;
 
 use crate::config::DLmdbConfig;
 use crate::config::LMDB_MAX_KEY_BYTES;
+use crate::kv_table::DB_KV;
 use crate::state_machine::LmdbStateMachine;
+use crate::wire::Value;
 
 struct LmdbStateMachineBuilder {
     temp_dir: TempDir,
@@ -79,10 +83,8 @@ async fn test_lmdb_state_machine_suite() {
 }
 
 // These tests bypass Raft and drive LmdbStateMachine directly via apply_chunk.
-// LmdbStateMachine never interprets `value`/TTL semantics itself — that lives in
-// db.rs now (see db_test.rs for TTL-specific coverage). Tests here only cover
-// mechanism: byte transparency, the empty-key guard, ordering/limit, and the
-// scan filter plumbing.
+// Reads return the stored bytes; db.rs decodes them (see db_test.rs). Writes look at
+// the TTL only to remove expired keys and to compare values.
 
 async fn make_sm() -> (LmdbStateMachine, TempDir) {
     let tmp = TempDir::new().expect("temp dir");
@@ -138,8 +140,8 @@ fn batch_entry(
 
 // ── Write-path transparency (M1/M2) ──────────────────────────────────────────
 //
-// LmdbStateMachine must never interpret `value` bytes for ANY write command —
-// Insert, CompareAndSwap, or Batch. This is what lets the generic
+// LmdbStateMachine must store a `value` without a write time unchanged, for ANY write
+// command — Insert, CompareAndSwap, or Batch. This is what lets the generic
 // StateMachineTestSuite (which writes raw, unwrapped bytes directly) round-trip
 // correctly. These payloads are deliberately NOT wire-tagged and some start
 // with bytes (0x00 / 0x01) that the old tag-parsing design would have
@@ -180,17 +182,182 @@ async fn test_batch_insert_stores_value_byte_for_byte_untouched() {
     assert_eq!(result, Some(Bytes::from(raw)));
 }
 
-// ── delete_local (M2) ─────────────────────────────────────────────────────────
+// ── TTL: only the data and the entry decide ──────────────────────────────────
 
+/// A value as it is in the Raft log.
+fn logged(
+    stored: Vec<u8>,
+    written_at: u64,
+) -> Vec<u8> {
+    Value::add_write_time(&stored, written_at)
+}
+
+/// Times far in the past: a node that used its own clock would get another result.
 #[tokio::test]
-async fn test_delete_local_removes_key() {
+async fn test_compare_and_swap_uses_the_write_time_not_the_clock() {
+    let stored = Value::encode_ttl(b"1", Some(100));
+    for (written_at, swapped) in [(99, false), (100, true)] {
+        let (sm, _tmp) = make_sm().await;
+        let new = logged(Value::encode_raw(b"2"), written_at);
+        let results = sm
+            .apply_chunk(&[
+                insert_entry(1, b"a", logged(stored.clone(), 70)),
+                cas_entry(2, b"a", None, &new),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(results[1].succeeded, swapped, "written at {written_at}");
+    }
+}
+
+/// The state machine of a node upgraded from v0.2.0, which stored `a` with only its expiry time.
+/// `None`: the node had already deleted `a`, because v0.2.0 did that when it read an expired key.
+async fn upgraded_sm(a: Option<&[u8]>) -> (LmdbStateMachine, TempDir) {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("lmdb");
+    std::fs::create_dir(&data_dir).unwrap();
+    let env = unsafe { EnvOpenOptions::new().max_dbs(3).open(&data_dir).unwrap() };
+    let mut txn = env.write_txn().unwrap();
+    let kv = env.create_database::<LmdbBytes, LmdbBytes>(&mut txn, Some(DB_KV)).unwrap();
+    if let Some(value) = a {
+        kv.put(&mut txn, b"a", value).unwrap();
+    }
+    txn.commit().unwrap();
+    env.prepare_for_closing().wait();
+
+    let sm = LmdbStateMachine::new(data_dir, &DLmdbConfig::new(tmp.path())).await.unwrap();
+    (sm, tmp)
+}
+
+/// Old data needs no write time: its expiry time is compared with the time of the new write.
+#[tokio::test]
+async fn test_put_if_absent_after_upgrade_same_result_on_every_node() {
+    let old = Value::encode_ttl(b"1", Some(100));
+    for (written_at, on_node) in [
+        (99, Some(old.as_slice())),
+        (101, Some(old.as_slice())),
+        (101, None),
+    ] {
+        let (sm, _tmp) = upgraded_sm(on_node).await;
+        let new = logged(Value::encode_raw(b"2"), written_at);
+
+        let results = sm.apply_chunk(&[cas_entry(1, b"a", None, &new)]).await.unwrap();
+
+        let expired = written_at > 100;
+        assert_eq!(results[0].succeeded, expired);
+        let stored = if expired {
+            Value::encode_raw(b"2")
+        } else {
+            old.clone()
+        };
+        assert_eq!(sm.get(b"a").unwrap(), Some(Bytes::from(stored)));
+    }
+}
+
+/// A write that v0.2.0 put in the log has no write time, so the upgrade cannot repair it: the
+/// result still depends on whether the node had deleted the expired key. See MIGRATION_GUIDE.md.
+#[tokio::test]
+async fn test_put_if_absent_logged_before_upgrade_depends_on_the_stored_key() {
+    let old = Value::encode_ttl(b"1", Some(100));
+    for (on_node, succeeded) in [(Some(old.as_slice()), false), (None, true)] {
+        let (sm, _tmp) = upgraded_sm(on_node).await;
+        let entry = cas_entry(1, b"a", None, &Value::encode_raw(b"2"));
+
+        let results = sm.apply_chunk(&[entry]).await.unwrap();
+
+        assert_eq!(results[0].succeeded, succeeded);
+    }
+}
+
+/// More expired keys than both writes remove: the key is still stored, but does not exist.
+#[tokio::test]
+async fn test_compare_and_swap_expired_key_not_yet_removed_counts_as_absent() {
     let (sm, _tmp) = make_sm().await;
-    sm.apply_chunk(&[insert_entry(1, b"k1", b"v1".to_vec())]).await.unwrap();
-    assert_eq!(sm.get(b"k1").unwrap(), Some(Bytes::from_static(b"v1")));
+    let expired: Vec<_> = (0..250)
+        .map(|n| BatchOp::Insert {
+            key: format!("a/{n:03}").into(),
+            value: Value::encode_ttl(b"1", Some(100)).into(),
+        })
+        .collect();
+    sm.apply_chunk(&[batch_entry(1, expired)]).await.unwrap();
 
-    sm.reader().delete_local(b"k1").unwrap();
+    let new = logged(Value::encode_raw(b"2"), 200);
+    let results = sm
+        .apply_chunk(&[
+            cas_entry(2, b"a/249", Some(&Value::encode_raw(b"1")), &new),
+            cas_entry(3, b"a/248", None, &new),
+        ])
+        .await
+        .unwrap();
 
-    assert_eq!(sm.get(b"k1").unwrap(), None);
+    assert_eq!(
+        results.iter().map(|r| r.succeeded).collect::<Vec<_>>(),
+        [false, true]
+    );
+}
+
+/// A batch also removes expired keys, and stores its values without the write time.
+#[tokio::test]
+async fn test_batch_with_write_time_removes_expired_keys() {
+    let (sm, _tmp) = make_sm().await;
+    let ops = vec![
+        BatchOp::Delete {
+            key: Bytes::from_static(b"other"),
+        },
+        BatchOp::Insert {
+            key: Bytes::from_static(b"b"),
+            value: logged(Value::encode_raw(b"2"), 100).into(),
+        },
+    ];
+    sm.apply_chunk(&[
+        insert_entry(1, b"a", logged(Value::encode_ttl(b"1", Some(100)), 70)),
+        batch_entry(2, ops),
+    ])
+    .await
+    .unwrap();
+
+    assert_eq!(sm.get(b"a").unwrap(), None);
+    assert_eq!(
+        sm.get(b"b").unwrap(),
+        Some(Bytes::from(Value::encode_raw(b"2")))
+    );
+}
+
+/// The node that installed the snapshot must remove the same keys as the others.
+#[tokio::test]
+async fn test_snapshot_install_keeps_removing_expired_keys() {
+    use d_engine::server_storage::SnapshotMetadata;
+
+    let (source, tmp) = make_sm().await;
+    source
+        .apply_chunk(&[insert_entry(
+            1,
+            b"a",
+            logged(Value::encode_ttl(b"1", Some(100)), 70),
+        )])
+        .await
+        .unwrap();
+    let dir = tmp.path().join("snapshot");
+    let last = source.generate_snapshot_data(dir.clone()).await.unwrap();
+
+    let (target, _tmp) = make_sm().await;
+    // Not in the snapshot, so it must also leave the expiry list.
+    target
+        .apply_chunk(&[insert_entry(1, b"old", Value::encode_ttl(b"1", Some(100)))])
+        .await
+        .unwrap();
+    let metadata = SnapshotMetadata {
+        last_included: Some(last),
+        checksum: Bytes::from(vec![0; 32]),
+    };
+    target.apply_snapshot_from_file(&metadata, dir).await.unwrap();
+    assert_eq!(target.reader().len(), 1);
+
+    let write = insert_entry(2, b"b", logged(Value::encode_raw(b"2"), 100));
+    target.apply_chunk(&[write]).await.unwrap();
+
+    assert_eq!(target.get(b"a").unwrap(), None);
+    assert_eq!(target.reader().len(), 1);
 }
 
 // ── scan filter mechanism (M3) ────────────────────────────────────────────────

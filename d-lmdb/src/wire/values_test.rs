@@ -157,3 +157,28 @@ fn test_roundtrip_ttl_none_decodes_as_raw() {
         _ => panic!("expected Raw when expires_at is None"),
     }
 }
+
+// ── write time ───────────────────────────────────────────────────────────────
+
+#[test]
+fn test_write_time_is_split_from_the_value_to_store() {
+    let stored = Value::encode_ttl(b"v", Some(2_000));
+    let logged = Value::add_write_time(&stored, 1_000);
+    assert_eq!(
+        Value::split_write_time(&logged),
+        (Some(1_000), stored.as_slice())
+    );
+}
+
+/// Entries of older versions are still in the Raft log after an upgrade.
+#[test]
+fn test_split_write_time_without_time_returns_the_value_unchanged() {
+    for logged in [
+        Value::encode_raw(b"longer than the header"),
+        Value::encode_ttl(b"v", Some(1)),
+        vec![],
+        vec![0x02, 1, 2],
+    ] {
+        assert_eq!(Value::split_write_time(&logged), (None, logged.as_slice()));
+    }
+}

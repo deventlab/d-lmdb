@@ -153,35 +153,18 @@ impl DLmdb {
         keys.iter().map(|k| self.fetch_local(k.as_ref())).collect()
     }
 
-    /// Raw bytes from the local state machine, then `decode_and_reap`.
+    /// Raw bytes from the local state machine, then `decode_present`.
     fn fetch_local(
         &self,
         key: &[u8],
     ) -> Result<Option<Bytes>> {
         let raw = self.reader.get(key)?;
-        self.decode_and_reap(key, raw)
+        decode_present(raw)
     }
 
-    /// Shared by all read paths: decode + apply TTL. Local delete-on-expiry is
-    /// safe without Raft since `expires_at` is already replicated.
-    fn decode_and_reap(
-        &self,
-        key: &[u8],
-        raw: Option<Bytes>,
-    ) -> Result<Option<Bytes>> {
-        let Some(raw) = raw else {
-            return Ok(None);
-        };
-        match decode_live_value(&raw, unix_now_secs())? {
-            DecodedValue::Present(payload) => Ok(Some(payload)),
-            DecodedValue::Expired => {
-                self.reader.delete_local(key)?;
-                Ok(None)
-            }
-        }
-    }
-
-    /// Number of keys. Eventual read — may lag behind the leader.
+    /// Number of stored keys. Eventual read — may lag behind the leader.
+    ///
+    /// Expired keys count until a later write removes them.
     pub fn len(&self) -> usize {
         self.reader.len()
     }
@@ -196,6 +179,8 @@ impl DLmdb {
     /// Bounded scan: returns at most `limit` entries. If `entries.len() == limit`,
     /// the result may be truncated. Pass `None` to scan without a cap (may load
     /// large datasets into memory).
+    ///
+    /// Skips expired keys. If there are many, a scan with a small `limit` can also be slow.
     pub fn scan_all(
         &self,
         limit: Option<usize>,
@@ -208,6 +193,8 @@ impl DLmdb {
     /// Bounded scan: returns at most `limit` entries. If `entries.len() == limit`,
     /// the result may be truncated. `after` is an exclusive lower bound for
     /// pagination — pass the last key from the previous page to continue scanning.
+    ///
+    /// Skips expired keys. If there are many, a scan with a small `limit` can also be slow.
     pub fn scan_prefix(
         &self,
         prefix: impl AsRef<[u8]>,
@@ -223,6 +210,8 @@ impl DLmdb {
     ///
     /// Scans keys in `[start, end)`, sorted ascending. Bounded scan: returns at
     /// most `limit` entries. If `entries.len() == limit`, the result may be truncated.
+    ///
+    /// Skips expired keys. If there are many, a scan with a small `limit` can also be slow.
     pub fn scan_range(
         &self,
         start: impl AsRef<[u8]>,
@@ -241,6 +230,8 @@ impl DLmdb {
     ///
     /// Scans keys in `[start, end)` in descending order. Bounded scan: returns at
     /// most `limit` entries. If `entries.len() == limit`, the result may be truncated.
+    ///
+    /// Skips expired keys. If there are many, a scan with a small `limit` can also be slow.
     pub fn scan_range_rev(
         &self,
         start: impl AsRef<[u8]>,
@@ -264,7 +255,7 @@ impl DLmdb {
     ) -> Result<Option<Bytes>> {
         let key = key.as_ref();
         let raw = self.inner.client().get_linearizable(key).await?;
-        self.decode_and_reap(key, raw)
+        decode_present(raw)
     }
 
     // ---- async lease read: leader-lease optimized, still strongly consistent ----
@@ -277,7 +268,7 @@ impl DLmdb {
     ) -> Result<Option<Bytes>> {
         let key = key.as_ref();
         let raw = self.inner.client().get_lease(key).await?;
-        self.decode_and_reap(key, raw)
+        decode_present(raw)
     }
 
     // ---- async writes: Raft consensus ---------------------------------------
@@ -291,12 +282,12 @@ impl DLmdb {
         validate_key(key.as_ref(), self.max_key_bytes)?;
         validate_value(value.as_ref(), self.max_value_bytes)?;
 
-        self.inner.client().put(key, Value::encode_raw(value.as_ref())).await?;
+        self.inner.client().put(key, encode_raw_now(value.as_ref())).await?;
         Ok(())
     }
 
-    /// Write `key`/`value` with an expiry. The key is physically removed once
-    /// `ttl_secs` have elapsed, on the next read/scan that observes it.
+    /// Write `key`/`value` with an expiry. Reads stop returning the key after `ttl_secs`; a later
+    /// write that stores a value removes it from disk. Needs synced clocks on all nodes.
     pub async fn put_with_ttl(
         &self,
         key: impl AsRef<[u8]>,
@@ -306,11 +297,9 @@ impl DLmdb {
         validate_key(key.as_ref(), self.max_key_bytes)?;
         validate_value(value.as_ref(), self.max_value_bytes)?;
 
-        let expires_at = unix_now_secs() + ttl_secs;
-        self.inner
-            .client()
-            .put(key, Value::encode_ttl(value.as_ref(), Some(expires_at)))
-            .await?;
+        let now = unix_now_secs();
+        let encoded = Value::encode_ttl(value.as_ref(), Some(now.saturating_add(ttl_secs)));
+        self.inner.client().put(key, Value::add_write_time(&encoded, now)).await?;
         Ok(())
     }
 
@@ -334,7 +323,7 @@ impl DLmdb {
             .map(|op| match op {
                 BatchOp::Insert { key, value } => BatchOp::Insert {
                     key,
-                    value: Value::encode_raw(&value).into(),
+                    value: encode_raw_now(&value).into(),
                 },
                 BatchOp::Delete { key } => BatchOp::Delete { key },
             })
@@ -356,6 +345,8 @@ impl DLmdb {
     }
 
     /// Insert `key` only if it does not already exist. Returns `true` if inserted.
+    ///
+    /// A key that had expired when you called this does not exist.
     pub async fn put_if_absent(
         &self,
         key: impl AsRef<[u8]> + Send,
@@ -367,11 +358,14 @@ impl DLmdb {
         Ok(self
             .inner
             .client()
-            .compare_and_swap(key, None::<&[u8]>, Value::encode_raw(value.as_ref()))
+            .compare_and_swap(key, None::<&[u8]>, encode_raw_now(value.as_ref()))
             .await?)
     }
 
     /// Atomic compare-and-swap. Returns `true` if the swap was applied.
+    ///
+    /// A key that had expired when you called this does not exist. The new value has no expiry, also
+    /// when the old one had one.
     pub async fn compare_and_swap(
         &self,
         key: impl AsRef<[u8]> + Send,
@@ -382,7 +376,7 @@ impl DLmdb {
         validate_value(new_value.as_ref(), self.max_value_bytes)?;
 
         let enc_expected = expected.map(|e| Value::encode_raw(e.as_ref()));
-        let enc_new = Value::encode_raw(new_value.as_ref());
+        let enc_new = encode_raw_now(new_value.as_ref());
         Ok(self
             .inner
             .client()
@@ -508,10 +502,6 @@ enum DecodedValue {
 }
 
 /// Decodes a raw stored value and applies TTL semantics. Pure — no I/O.
-///
-/// Note: expired entries found via `decode_for_scan` (scan path) are NOT
-/// physically reaped, unlike point reads via `decode_and_reap` — scans run
-/// on a read-only LMDB txn and structurally cannot delete.
 fn decode_live_value(
     raw: &[u8],
     now_secs: u64,
@@ -530,6 +520,23 @@ fn decode_live_value(
         }
         Err(_) => Err(Error::Storage("corrupt value: invalid tag byte".into())),
     }
+}
+
+/// Shared by all point reads. A read never deletes: it is not in the Raft log, so only this node
+/// would lose the key.
+fn decode_present(raw: Option<Bytes>) -> Result<Option<Bytes>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match decode_live_value(&raw, unix_now_secs())? {
+        DecodedValue::Present(payload) => Ok(Some(payload)),
+        DecodedValue::Expired => Ok(None),
+    }
+}
+
+/// A value without expiry, as it goes into the Raft log.
+fn encode_raw_now(payload: &[u8]) -> Vec<u8> {
+    Value::add_write_time(&Value::encode_raw(payload), unix_now_secs())
 }
 
 // ---- scan filter --------------------------------------------------------------
