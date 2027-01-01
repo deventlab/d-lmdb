@@ -20,8 +20,8 @@ use d_engine::common::LogId;
 use d_engine::state_machine_test::copy_storage_dir;
 use tempfile::TempDir;
 
-use super::LmdbStateMachine;
 use crate::config::DLmdbConfig;
+use crate::state_machine::LmdbStateMachine;
 use crate::state_machine::value::Value;
 
 type Filter = fn(&[u8]) -> Option<Vec<u8>>;
@@ -58,7 +58,7 @@ async fn open_after_crash(
     sm: &LmdbStateMachine,
     dir: &Path,
 ) -> (LmdbStateMachine, TempDir) {
-    let _saving = sm.saver.saving.lock().unwrap();
+    let _saving = sm.writer.saving.lock().unwrap();
     open_copy(dir).await
 }
 
@@ -121,9 +121,9 @@ async fn test_reads_before_the_save_return_the_newest_data() {
     ])
     .await
     .unwrap();
-    sm.saver.save().unwrap();
+    sm.writer.save().unwrap();
 
-    let blocked = sm.saver.saving.lock().unwrap();
+    let blocked = sm.writer.saving.lock().unwrap();
     let commits = sm.reader.env.info().last_txn_id;
     sm.apply_chunk(&[
         delete(5, "a"),
@@ -180,7 +180,7 @@ async fn test_reads_before_the_save_return_the_newest_data() {
         "applying must not wait for the disk"
     );
     drop(blocked);
-    sm.saver.save().unwrap();
+    sm.writer.save().unwrap();
     assert_eq!(sm.reader.env.info().last_txn_id, commits + 1);
     check();
 }
@@ -189,7 +189,7 @@ async fn test_reads_before_the_save_return_the_newest_data() {
 async fn test_compare_and_swap_sees_unsaved_writes() {
     let dir = TempDir::new().unwrap();
     let sm = open(dir.path()).await;
-    let _blocked = sm.saver.saving.lock().unwrap();
+    let _blocked = sm.writer.saving.lock().unwrap();
     let swap = |index, expected: Option<&str>, value: &str| {
         entry(
             index,
@@ -307,7 +307,7 @@ async fn test_results_do_not_depend_on_when_the_node_saves_or_crashes() {
         for entry in &entries {
             let result = every_entry.apply_chunk(std::slice::from_ref(entry)).await.unwrap();
             results.push(result[0].succeeded);
-            every_entry.saver.save().unwrap();
+            every_entry.writer.save().unwrap();
         }
 
         let dir = TempDir::new().unwrap();
@@ -325,7 +325,7 @@ async fn test_results_do_not_depend_on_when_the_node_saves_or_crashes() {
             );
             next = end;
             match rng.below(4) {
-                0 => sm.saver.save().unwrap(),
+                0 => sm.writer.save().unwrap(),
                 1 => {
                     let (restarted, image) =
                         open_after_crash(&sm, images.last().map_or(dir.path(), TempDir::path))
@@ -337,7 +337,7 @@ async fn test_results_do_not_depend_on_when_the_node_saves_or_crashes() {
                 _ => {}
             }
         }
-        sm.saver.save().unwrap();
+        sm.writer.save().unwrap();
         assert_eq!(dump(&sm), dump(&every_entry), "seed {seed}");
     }
 }
@@ -348,9 +348,9 @@ async fn test_crash_before_the_save_returns_to_the_saved_position_and_data() {
     let dir = TempDir::new().unwrap();
     let sm = open(dir.path()).await;
     sm.apply_chunk(&[put(1, "a", "1")]).await.unwrap();
-    sm.saver.save().unwrap();
+    sm.writer.save().unwrap();
 
-    let blocked = sm.saver.saving.lock().unwrap();
+    let blocked = sm.writer.saving.lock().unwrap();
     sm.apply_chunk(&[put(2, "a", "2"), put(3, "b", "2")]).await.unwrap();
     assert_eq!(sm.last_applied().index, 3);
 
@@ -395,7 +395,7 @@ async fn test_snapshot_install_replaces_unsaved_writes() {
         checksum: Bytes::from(vec![0; 32]),
     };
     target.apply_snapshot_from_file(&metadata, path).await.unwrap();
-    target.saver.save().unwrap();
+    target.writer.save().unwrap();
 
     let scan = target.reader().scan_all(None, None::<Filter>).unwrap();
     assert_eq!(scan.revision, 2);
@@ -429,7 +429,7 @@ async fn test_applied_write_is_readable_at_once_while_saving() {
         let (sm, stop) = (sm.clone(), stop.clone());
         move || {
             while !stop.load(Ordering::SeqCst) {
-                sm.saver.save().unwrap();
+                sm.writer.save().unwrap();
             }
         }
     });
@@ -491,11 +491,11 @@ async fn test_failed_save_stops_applying_and_keeps_the_saved_position() {
     };
     let sm = LmdbStateMachine::new(dir.path().join("lmdb"), &config).await.unwrap();
     sm.apply_chunk(&[put(1, "a", "1")]).await.unwrap();
-    sm.saver.save().unwrap();
+    sm.writer.save().unwrap();
 
     let large = "x".repeat(2 * MIB);
     sm.apply_chunk(&[put(2, "b", &large)]).await.unwrap();
-    assert!(sm.saver.save().is_err());
+    assert!(sm.writer.save().is_err());
 
     assert!(sm.apply_chunk(&[put(3, "c", "1")]).await.is_err());
     assert!(sm.generate_snapshot_data(dir.path().join("snapshot")).await.is_err());
@@ -504,7 +504,7 @@ async fn test_failed_save_stops_applying_and_keeps_the_saved_position() {
     let (restarted, _image) = open_after_crash(&sm, dir.path()).await;
     assert_eq!(restarted.last_applied().index, 1);
     restarted.apply_chunk(&[put(2, "b", &large), put(3, "c", "1")]).await.unwrap();
-    restarted.saver.save().unwrap();
+    restarted.writer.save().unwrap();
     assert_eq!(restarted.reader().len(), 3);
 }
 
@@ -556,7 +556,7 @@ async fn test_memory_is_limited_within_one_chunk() {
 async fn test_last_applied_includes_the_visible_part_of_a_chunk() {
     let dir = TempDir::new().unwrap();
     let sm = Arc::new(open_with_small_buffer(dir.path()).await);
-    let blocked = sm.saver.saving.lock().unwrap();
+    let blocked = sm.writer.saving.lock().unwrap();
     let value = "x".repeat(SMALL_BUFFER / 20);
     let chunk: Vec<_> = (1..=30).map(|index| put(index, "a", &value)).collect();
     let applying = tokio::spawn({
@@ -587,7 +587,7 @@ async fn test_compare_and_swap_works_when_all_reader_slots_are_used() {
     let dir = TempDir::new().unwrap();
     let sm = open(dir.path()).await;
     sm.apply_chunk(&[put(1, "a", "1")]).await.unwrap();
-    sm.saver.save().unwrap();
+    sm.writer.save().unwrap();
 
     // A thread keeps its slot until it ends.
     let (ready, stop) = (Arc::new(Barrier::new(141)), Arc::new(Barrier::new(141)));
@@ -631,13 +631,13 @@ async fn test_panic_during_a_save_stops_the_node() {
     let sm = Arc::new(open(dir.path()).await);
     let other = sm.clone();
     let panicked = std::thread::spawn(move || {
-        let _saving = other.saver.saving.lock();
+        let _saving = other.writer.saving.lock();
         panic!("expected by this test");
     });
     assert!(panicked.join().is_err());
 
     assert!(sm.apply_chunk(&[put(1, "a", "1")]).await.is_err());
-    assert!(sm.saver.save().is_err());
+    assert!(sm.writer.save().is_err());
 }
 
 #[tokio::test]
