@@ -10,19 +10,24 @@ use d_engine::LeaderInfo;
 use d_engine::MembershipSnapshot;
 use d_engine::RaftNodeConfig;
 use d_engine::ScanResult;
-use tokio::sync::watch;
+use tokio::sync::watch::Receiver;
 
 use crate::Error;
 use crate::Result;
 use crate::config::DLmdbConfig;
 use crate::config::LMDB_MAX_KEY_BYTES;
-use crate::lock::DataDirLock;
+use crate::db::lock::DataDirLock;
+use crate::db::time::unix_now_secs;
+use crate::raft_log::LmdbStorageEngine;
 use crate::state_machine::LmdbReader;
 use crate::state_machine::LmdbStateMachine;
-use crate::storage_engine::LmdbStorageEngine;
-use crate::unix_now_secs;
-use crate::watch::Watcher;
-use crate::wire::Value;
+use crate::state_machine::Value;
+
+mod lock;
+mod time;
+mod watch;
+
+pub use watch::Watcher;
 
 type Inner = EmbeddedEngine;
 
@@ -470,7 +475,7 @@ impl DLmdb {
     ///   short time two nodes may run the job. Save results with
     ///   [`compare_and_swap`](Self::compare_and_swap), so that only one of them counts.
     /// - **That this node stopped because of an error.** The value then stays as it was.
-    pub fn watch_leader(&self) -> watch::Receiver<Option<LeaderInfo>> {
+    pub fn watch_leader(&self) -> Receiver<Option<LeaderInfo>> {
         self.inner.leader_change_notifier()
     }
 

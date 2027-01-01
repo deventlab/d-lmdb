@@ -6,7 +6,7 @@ use super::decode_live_value;
 use super::validate_key;
 use super::validate_value;
 use crate::Error;
-use crate::wire::Value;
+use crate::state_machine::Value;
 use bytes::Bytes;
 use d_engine::ClientApi;
 

@@ -8,7 +8,7 @@ use heed::Env;
 use heed::RwTxn;
 use heed::types::Bytes as LmdbBytes;
 
-use crate::wire::Value;
+use crate::state_machine::value::Value;
 
 #[cfg(test)]
 #[path = "kv_table_test.rs"]

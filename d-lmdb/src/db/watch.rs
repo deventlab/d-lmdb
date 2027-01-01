@@ -8,7 +8,7 @@ use d_engine::WatcherHandle;
 
 use crate::Error;
 use crate::Result;
-use crate::wire::Value;
+use crate::state_machine::Value;
 
 #[cfg(test)]
 #[path = "watch_test.rs"]

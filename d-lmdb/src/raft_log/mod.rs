@@ -298,5 +298,5 @@ impl StorageEngine for LmdbStorageEngine {
 }
 
 #[cfg(test)]
-#[path = "storage_engine_test.rs"]
-mod storage_engine_test;
+#[path = "raft_log_test.rs"]
+mod raft_log_test;

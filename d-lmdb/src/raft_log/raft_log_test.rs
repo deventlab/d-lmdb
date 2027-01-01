@@ -16,7 +16,7 @@ use d_engine::storage_engine_test::StorageEngineBuilder;
 use d_engine::storage_engine_test::StorageEngineTestSuite;
 use tempfile::TempDir;
 
-use crate::storage_engine::LmdbStorageEngine;
+use crate::raft_log::LmdbStorageEngine;
 
 const TEST_LOG_SIZE: usize = 128 * 1024 * 1024;
 
