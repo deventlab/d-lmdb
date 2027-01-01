@@ -1,9 +1,7 @@
-use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::io;
 use std::ops::Bound;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -66,10 +64,6 @@ pub(crate) struct LmdbStateMachine {
     last_applied_index: AtomicU64,
     last_applied_term: AtomicU64,
 
-    // In-memory term cache: log_index → term. Populated during apply_chunk.
-    // Not persisted across restarts (reconstructed from Raft log on recovery).
-    entry_terms: Mutex<BTreeMap<u64, u64>>,
-
     map_size: usize,
 }
 
@@ -124,7 +118,6 @@ impl LmdbStateMachine {
             closed: AtomicBool::new(false),
             last_applied_index: AtomicU64::new(last_applied_index),
             last_applied_term: AtomicU64::new(last_applied_term),
-            entry_terms: Mutex::new(BTreeMap::new()),
             map_size: config.map_size_gb,
         })
     }
@@ -660,12 +653,6 @@ impl StateMachine for LmdbStateMachine {
 
             results.push(result);
 
-            // Track term for this index (in-memory, not persisted across restarts).
-            self.entry_terms
-                .lock()
-                .expect("entry_terms lock poisoned")
-                .insert(entry.index, entry.term);
-
             highest = Some(LogId {
                 index: entry.index,
                 term: entry.term,
@@ -726,12 +713,11 @@ impl StateMachine for LmdbStateMachine {
         .map_err(io::Error::other)?;
 
         // Update in-memory atomics after blocking I/O completes.
-        if result.is_ok() {
-            if let Some(last) = metadata.last_included {
-                self.last_applied_index.store(last.index, Ordering::SeqCst);
-                self.last_applied_term.store(last.term, Ordering::SeqCst);
-            }
-            self.entry_terms.lock().expect("entry_terms poisoned").clear();
+        if result.is_ok()
+            && let Some(last) = metadata.last_included
+        {
+            self.last_applied_index.store(last.index, Ordering::SeqCst);
+            self.last_applied_term.store(last.term, Ordering::SeqCst);
         }
 
         result

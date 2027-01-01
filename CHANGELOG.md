@@ -18,6 +18,7 @@ All notable changes to this project will be documented in this file.
 - **Expired keys that nobody read stayed on disk** (#16). Each write that stores a value now removes up to 100 of them; a `delete` removes none.
 - **An invalid key could stop the whole cluster** (#30). Empty keys and keys over 511 bytes now return an error.
 - **An older version could open newer data and lose values** (#34). d-lmdb now returns an error if the data, or a snapshot from another node, has a newer format.
+- **Memory use grew with every write** (#36), until the node restarted or installed a snapshot.
 
 ### Added
 
