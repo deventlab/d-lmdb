@@ -5,7 +5,6 @@
 use heed::Database;
 use heed::DatabaseFlags;
 use heed::Env;
-use heed::RoTxn;
 use heed::RwTxn;
 use heed::types::Bytes as LmdbBytes;
 
@@ -75,14 +74,6 @@ impl KvTable {
         self.values
     }
 
-    pub(crate) fn get<'t>(
-        &self,
-        txn: &'t RoTxn,
-        key: &[u8],
-    ) -> heed::Result<Option<&'t [u8]>> {
-        self.values.get(txn, key)
-    }
-
     pub(crate) fn put(
         &self,
         wtxn: &mut RwTxn,
@@ -146,7 +137,7 @@ impl KvTable {
     }
 }
 
-fn expires_at(value: &[u8]) -> Option<u64> {
+pub(crate) fn expires_at(value: &[u8]) -> Option<u64> {
     match Value::decode(value) {
         Ok(Value::Ttl { expires_at, .. }) => Some(expires_at),
         _ => None,

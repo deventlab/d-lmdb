@@ -578,7 +578,7 @@ impl Cluster {
         std::fs::read_to_string(log)
             .unwrap()
             .lines()
-            .any(|line| line.contains("persist_entries failed") && line.contains("MapFull"))
+            .any(|line| line.contains("WAL fsync failed") && line.contains("MapFull"))
     }
 
     pub fn report(&self) -> String {

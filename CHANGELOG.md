@@ -19,6 +19,7 @@ All notable changes to this project will be documented in this file.
 - **An invalid key could stop the whole cluster** (#30). Empty keys and keys over 511 bytes now return an error.
 - **An older version could open newer data and lose values** (#34). d-lmdb now returns an error if the data, or a snapshot from another node, has a newer format.
 - **Memory use grew with every write** (#36), until the node restarted or installed a snapshot.
+- **Writes waited for the disk too often** (#38). Writes that arrive together now share one disk flush, and LMDB is updated in the background. A write still returns success only after a majority of nodes have it on disk.
 
 ### Added
 

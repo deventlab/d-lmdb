@@ -129,7 +129,7 @@ impl DLmdb {
         Ok(())
     }
 
-    // ---- sync reads: bypass Raft, direct LMDB memory-map -------------------
+    // ---- sync reads: bypass Raft, local data only ---------------------------
 
     /// Eventual read. Not guaranteed to reflect the latest committed write.
     pub fn get(
@@ -166,7 +166,7 @@ impl DLmdb {
 
     /// Number of stored keys. Eventual read — may lag behind the leader.
     ///
-    /// Expired keys count until a later write removes them.
+    /// Expired keys count until they are removed from disk, a moment after a later write.
     pub fn len(&self) -> usize {
         self.reader.len()
     }

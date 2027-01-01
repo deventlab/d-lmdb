@@ -219,6 +219,22 @@ async fn delete_works_for_keys_over_a_lowered_limit() {
 
 // ── TTL semantics ──
 
+/// A write removes expired keys from disk a moment after it returns.
+async fn wait_for_len(
+    db: &DLmdb,
+    len: usize,
+) {
+    let started = std::time::Instant::now();
+    while db.len() != len {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{} keys left",
+            db.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn put_with_ttl_returns_value_before_expiry() {
     let dir = tempfile::tempdir().unwrap();
@@ -248,7 +264,7 @@ async fn put_with_ttl_expires_and_is_physically_removed() {
     // gone, not just logically expired but still sitting in LMDB.
     assert!(!db.exists(b"session:1").unwrap());
     db.put(b"other", b"v").await.unwrap();
-    assert_eq!(db.len(), 1);
+    wait_for_len(&db, 1).await;
 
     db.close().await.unwrap();
 }

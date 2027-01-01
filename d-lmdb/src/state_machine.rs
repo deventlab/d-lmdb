@@ -2,9 +2,18 @@ use std::collections::VecDeque;
 use std::io;
 use std::ops::Bound;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::RwLock;
+use std::sync::RwLockReadGuard;
+use std::sync::RwLockWriteGuard;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -21,8 +30,8 @@ use heed::Database;
 use heed::Env;
 use heed::EnvFlags;
 use heed::EnvOpenOptions;
+use heed::MdbError;
 use heed::RoTxn;
-use heed::RwTxn;
 use heed::types::Bytes as LmdbBytes;
 use tracing::error;
 use tracing::info;
@@ -33,6 +42,10 @@ use crate::config::LMDB_MAX_KEY_BYTES;
 use crate::kv_table::DB_KV;
 use crate::kv_table::KvTable;
 use crate::wire::Value;
+use crate::write_buffer::Batch;
+use crate::write_buffer::Change;
+use crate::write_buffer::Write;
+use crate::write_buffer::WriteBuffer;
 
 const DB_META: &str = "meta";
 
@@ -44,20 +57,103 @@ const META_LAST_APPLIED_TERM: &str = "last_applied_term";
 /// values in the Raft log, changes. Older versions then refuse to open the data.
 const FORMAT: u64 = 1;
 
-/// Reads the LMDB data directly, without going through d-engine. `DLmdb` keeps one, taken from
-/// the state machine before the engine owns it; a clone opens no new file, it shares the `Env`.
+/// How long an applied write may wait before the background thread saves it to LMDB.
+const SAVE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// With this much unsaved, applying waits until it is saved. While a save runs, as much again can
+/// be in memory.
+const MAX_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+
+/// Reads the data directly, without going through d-engine: LMDB plus the writes that are not saved
+/// there yet. `DLmdb` keeps one, taken from the state machine before the engine owns it; a clone
+/// opens no new file, it shares the `Env`.
 #[derive(Debug, Clone)]
 pub(crate) struct LmdbReader {
     env: Env,
     kv_db: Database<LmdbBytes, LmdbBytes>,
     meta_db: Database<heed::types::Str, LmdbBytes>,
+    buffer: Arc<RwLock<WriteBuffer>>,
+    /// Lets `get` skip the lock when everything is in LMDB. Changed only under the `buffer` lock.
+    has_buffered: Arc<AtomicBool>,
+}
+
+/// Saves applied writes to LMDB. The only place that writes to it, besides a snapshot install.
+#[derive(Debug)]
+struct Saver {
+    reader: LmdbReader,
+    kv: KvTable,
+    /// Only one save at a time. Lock it before `buffer`.
+    saving: Mutex<()>,
+}
+
+impl Saver {
+    /// Returns when every write applied before this call is on disk.
+    fn save(&self) -> io::Result<()> {
+        let _saving = self.saving.lock().map_err(|_| unfinished_save())?;
+        let Some(batch) = self.reader.buffer_mut().take() else {
+            return Ok(());
+        };
+        let result = self.write(&batch).map_err(lmdb_err);
+        let mut buffer = self.reader.buffer_mut();
+        match &result {
+            Ok(()) => {
+                buffer.mark_saved(batch);
+                self.reader.has_buffered.store(!buffer.is_empty(), Ordering::SeqCst);
+            }
+            Err(e) => buffer.put_back(batch, e.to_string()),
+        }
+        result
+    }
+
+    /// Data and position are in one transaction, so after a crash the position is exactly the last
+    /// entry whose effects are in the database.
+    fn write(
+        &self,
+        batch: &Batch,
+    ) -> heed::Result<()> {
+        let mut wtxn = self.reader.env.write_txn()?;
+        for write in &batch.writes {
+            if let Some(written_at) = write.written_at {
+                self.kv.remove_expired(&mut wtxn, written_at)?;
+            }
+            for (key, value) in &write.changes {
+                match value {
+                    Some(value) => self.kv.put(&mut wtxn, key, value)?,
+                    None => self.kv.delete(&mut wtxn, key)?,
+                }
+            }
+        }
+        let LogId { index, term } = batch.position;
+        let meta_db = self.reader.meta_db;
+        meta_db.put(&mut wtxn, META_LAST_APPLIED_INDEX, &index.to_le_bytes())?;
+        meta_db.put(&mut wtxn, META_LAST_APPLIED_TERM, &term.to_le_bytes())?;
+        wtxn.commit()
+    }
+
+    /// Runs on its own thread until the state machine is dropped.
+    fn run(
+        &self,
+        wake: mpsc::Receiver<()>,
+    ) {
+        while wake.recv().is_ok() {
+            // Collect more writes, so that they share one disk flush.
+            if wake.recv_timeout(SAVE_INTERVAL) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                return;
+            }
+            if let Err(e) = self.save() {
+                error!("Could not save applied writes to LMDB: {e}");
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct LmdbStateMachine {
     reader: LmdbReader,
-    /// All changes to the data go through this table.
-    kv: KvTable,
+    saver: Arc<Saver>,
+    /// Wakes the background thread. Dropping it ends the thread.
+    wake: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
     /// Set by `close()`. Once set, every read and write through the engine returns an error.
     closed: AtomicBool,
 
@@ -108,13 +204,29 @@ impl LmdbStateMachine {
             "LmdbStateMachine opened"
         );
 
-        Ok(Self {
-            reader: LmdbReader {
-                env,
-                kv_db: kv.values(),
-                meta_db,
-            },
+        let reader = LmdbReader {
+            env,
+            kv_db: kv.values(),
+            meta_db,
+            buffer: Arc::default(),
+            has_buffered: Arc::default(),
+        };
+        let saver = Arc::new(Saver {
+            reader: reader.clone(),
             kv,
+            saving: Mutex::default(),
+        });
+        let (wake, woken) = mpsc::channel();
+        let thread = std::thread::Builder::new().name("d-lmdb-save".into()).spawn({
+            let saver = saver.clone();
+            move || saver.run(woken)
+        })?;
+
+        Ok(Self {
+            reader,
+            saver,
+            wake: Some(wake),
+            thread: Some(thread),
             closed: AtomicBool::new(false),
             last_applied_index: AtomicU64::new(last_applied_index),
             last_applied_term: AtomicU64::new(last_applied_term),
@@ -134,76 +246,73 @@ impl LmdbStateMachine {
         self.last_applied_index.store(last_applied.index, Ordering::SeqCst);
         self.last_applied_term.store(last_applied.term, Ordering::SeqCst);
     }
-
-    pub(crate) fn persist_last_applied(
-        &self,
-        last_applied: LogId,
-    ) -> io::Result<()> {
-        let mut wtxn = self.reader.env.write_txn().map_err(lmdb_err)?;
-        self.reader
-            .meta_db
-            .put(
-                &mut wtxn,
-                META_LAST_APPLIED_INDEX,
-                &last_applied.index.to_le_bytes(),
-            )
-            .map_err(lmdb_err)?;
-        self.reader
-            .meta_db
-            .put(
-                &mut wtxn,
-                META_LAST_APPLIED_TERM,
-                &last_applied.term.to_le_bytes(),
-            )
-            .map_err(lmdb_err)?;
-        wtxn.commit().map_err(lmdb_err)?;
-        self.update_last_applied(last_applied);
-        Ok(())
-    }
 }
 
 impl LmdbStateMachine {
     /// Returns `false` if a compare-and-swap did not match.
     ///
     /// The result may depend only on the stored data and the entry, never on the clock of this
-    /// node. Otherwise the nodes would store different data.
-    fn apply_command(
-        &self,
-        wtxn: &mut RwTxn,
+    /// node or on what is already saved. Otherwise the nodes would store different data.
+    fn apply_command<'a>(
+        &'a self,
+        mut buffer: RwLockWriteGuard<'a, WriteBuffer>,
+        position: LogId,
         command: &Command,
-    ) -> heed::Result<bool> {
-        if let Some(written_at) = write_time(command) {
-            self.kv.remove_expired(wtxn, written_at)?;
-        }
-        match command {
-            Command::Insert { key, value } => {
-                self.kv.put(wtxn, key, Value::split_write_time(value).1)?;
-            }
-            Command::Delete { key } => self.kv.delete(wtxn, key)?,
-            Command::CompareAndSwap {
-                key,
-                expected,
-                value,
-            } => {
-                let (written_at, value) = Value::split_write_time(value);
-                if !swap_matches(self.kv.get(wtxn, key)?, expected.as_deref(), written_at) {
-                    return Ok(false);
+    ) -> io::Result<(bool, RwLockWriteGuard<'a, WriteBuffer>)> {
+        let written_at = write_time(command);
+        let applied = match command {
+            Command::CompareAndSwap { key, expected, .. } => {
+                let mut stored = self.reader.get_to_apply(&buffer, key)?;
+                if stored.as_deref().is_some_and(|v| buffer.removal_matters(v, written_at)) {
+                    buffer = self.save_within_chunk(buffer)?;
+                    stored = self.reader.get_to_apply(&buffer, key)?;
                 }
-                self.kv.put(wtxn, key, value)?;
+                swap_matches(stored.as_deref(), expected.as_deref(), written_at)
             }
-            Command::Batch { ops } => {
-                for op in ops {
-                    match op {
-                        BatchOp::Insert { key, value } => {
-                            self.kv.put(wtxn, key, Value::split_write_time(value).1)?;
-                        }
-                        BatchOp::Delete { key } => self.kv.delete(wtxn, key)?,
-                    }
-                }
-            }
-            Command::Noop => {}
+            _ => true,
+        };
+        let changes = if applied {
+            changes(command)
+        } else {
+            Vec::new()
+        };
+        self.add_to_buffer(
+            &mut buffer,
+            position,
+            Write {
+                written_at,
+                changes,
+            },
+        );
+        Ok((applied, buffer))
+    }
+
+    /// Saves in the middle of a chunk. This releases the lock, so a reader can see the entries
+    /// applied so far. That is also a correct state.
+    fn save_within_chunk<'a>(
+        &'a self,
+        buffer: RwLockWriteGuard<'a, WriteBuffer>,
+    ) -> io::Result<RwLockWriteGuard<'a, WriteBuffer>> {
+        // Before the lock is released: a snapshot must not be newer than `last_applied`.
+        self.update_last_applied(buffer.position());
+        drop(buffer);
+        self.saver.save()?;
+        Ok(self.reader.buffer_mut())
+    }
+
+    fn add_to_buffer(
+        &self,
+        buffer: &mut WriteBuffer,
+        position: LogId,
+        write: Write,
+    ) {
+        self.reader.has_buffered.store(true, Ordering::SeqCst);
+        if buffer.add(position, write)
+            && let Some(wake) = &self.wake
+        {
+            // Fails only if the thread has ended. Then the limit, `close` or drop starts a save.
+            let _ = wake.send(());
         }
-        Ok(true)
     }
 
     /// Opens a snapshot directory read-only and without a lock file, runs `f`, and closes the env
@@ -362,6 +471,28 @@ fn write_time(command: &Command) -> Option<u64> {
     }
 }
 
+/// What the command stores and deletes. The values are stored without the write time.
+fn changes(command: &Command) -> Vec<Change> {
+    let put = |key: &Bytes, value: &Bytes| {
+        let stored = value.slice_ref(Value::split_write_time(value).1);
+        (key.clone(), Some(stored))
+    };
+    match command {
+        Command::Insert { key, value } | Command::CompareAndSwap { key, value, .. } => {
+            vec![put(key, value)]
+        }
+        Command::Delete { key } => vec![(key.clone(), None)],
+        Command::Batch { ops } => ops
+            .iter()
+            .map(|op| match op {
+                BatchOp::Insert { key, value } => put(key, value),
+                BatchOp::Delete { key } => (key.clone(), None),
+            })
+            .collect(),
+        Command::Noop => Vec::new(),
+    }
+}
+
 /// Compares the values the caller sees: an expired key does not exist, and the expiry time is not
 /// part of the value. Entries without a write time are compared byte for byte.
 fn swap_matches(
@@ -382,58 +513,177 @@ fn swap_matches(
 
 impl Drop for LmdbStateMachine {
     fn drop(&mut self) {
-        let log_id = self.last_applied();
-        if let Err(e) = self.persist_last_applied(log_id) {
-            error!("LmdbStateMachine: failed to persist last_applied on drop: {e}");
+        self.wake = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Err(e) = self.saver.save() {
+            error!("Could not save applied writes to LMDB on drop: {e}");
         }
     }
 }
 
 impl LmdbReader {
-    /// Number of keys.
-    pub(crate) fn len(&self) -> usize {
-        let rtxn = match self.env.read_txn() {
-            Ok(t) => t,
-            Err(_) => return 0,
-        };
-        self.kv_db.len(&rtxn).unwrap_or(0) as usize
+    fn buffer(&self) -> RwLockReadGuard<'_, WriteBuffer> {
+        self.buffer.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The position of the last applied entry, read in the same transaction as the data, so a
-    /// scan never reports a position newer or older than the entries it returns.
-    fn revision(
+    fn buffer_mut(&self) -> RwLockWriteGuard<'_, WriteBuffer> {
+        self.buffer.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Both parts of the data at one moment. The transaction must start under the lock: a write
+    /// leaves `buffer` only after it is in LMDB, so it is always in at least one of them.
+    fn view(&self) -> io::Result<(RwLockReadGuard<'_, WriteBuffer>, RoTxn<'_>)> {
+        let buffer = self.buffer();
+        let rtxn = self.read_txn()?;
+        Ok((buffer, rtxn))
+    }
+
+    fn read_txn(&self) -> io::Result<RoTxn<'_>> {
+        self.env.read_txn().map_err(lmdb_err)
+    }
+
+    fn get_in(
+        &self,
+        buffer: &WriteBuffer,
+        rtxn: &RoTxn,
+        key: &[u8],
+    ) -> io::Result<Option<Bytes>> {
+        if let Some(value) = buffer.get(key) {
+            return Ok(value.clone());
+        }
+        self.get_saved(rtxn, key)
+    }
+
+    /// Like `get_in`, but also works when reading threads use all reader slots of LMDB. An error
+    /// while applying would stop the node.
+    fn get_to_apply(
+        &self,
+        buffer: &WriteBuffer,
+        key: &[u8],
+    ) -> io::Result<Option<Bytes>> {
+        match self.env.read_txn() {
+            // A write transaction needs no slot, but it waits for a running save.
+            Err(heed::Error::Mdb(MdbError::ReadersFull)) => {
+                let wtxn = self.env.write_txn().map_err(lmdb_err)?;
+                self.get_in(buffer, &wtxn, key)
+            }
+            rtxn => self.get_in(buffer, &rtxn.map_err(lmdb_err)?, key),
+        }
+    }
+
+    fn get_saved(
         &self,
         rtxn: &RoTxn,
+        key: &[u8],
+    ) -> io::Result<Option<Bytes>> {
+        let value = self.kv_db.get(rtxn, key).map_err(lmdb_err)?;
+        Ok(value.map(Bytes::copy_from_slice))
+    }
+
+    /// Number of keys.
+    pub(crate) fn len(&self) -> usize {
+        self.count().unwrap_or(0)
+    }
+
+    fn count(&self) -> io::Result<usize> {
+        let (buffer, rtxn) = self.view()?;
+        let mut count = self.kv_db.len(&rtxn).map_err(lmdb_err)? as usize;
+        for (key, value) in buffer.range(Bound::Unbounded, None) {
+            let saved = self.kv_db.get(&rtxn, key).map_err(lmdb_err)?.is_some();
+            match (saved, value.is_some()) {
+                (false, true) => count += 1,
+                (true, false) => count -= 1,
+                _ => {}
+            }
+        }
+        Ok(count)
+    }
+
+    /// The position of the last applied entry, from the same moment as the data, so a scan never
+    /// reports a position newer or older than the entries it returns.
+    fn revision(
+        &self,
+        buffer: &WriteBuffer,
+        rtxn: &RoTxn,
     ) -> io::Result<u64> {
-        Ok(self
+        let saved = self
             .meta_db
             .get(rtxn, META_LAST_APPLIED_INDEX)
             .map_err(lmdb_err)?
             .map(u64_from_bytes)
-            .unwrap_or(0))
+            .unwrap_or(0);
+        // After a restart or a snapshot install, the saved position is the newer one.
+        Ok(saved.max(buffer.position().index))
     }
 
     pub(crate) fn get(
         &self,
         key: &[u8],
     ) -> io::Result<Option<Bytes>> {
-        let rtxn = self.env.read_txn().map_err(lmdb_err)?;
-        let value = self.kv_db.get(&rtxn, key).map_err(lmdb_err)?;
-        Ok(value.map(Bytes::copy_from_slice))
+        if !self.has_buffered.load(Ordering::SeqCst) {
+            return self.get_saved(&self.read_txn()?, key);
+        }
+        let (buffer, rtxn) = self.view()?;
+        self.get_in(&buffer, &rtxn, key)
     }
 
-    /// Reads every key in one transaction, so all values come from the same state.
+    /// Reads every key at one moment, so all values come from the same state.
     fn get_multi(
         &self,
         keys: &[Bytes],
     ) -> io::Result<Vec<Option<Bytes>>> {
-        let rtxn = self.env.read_txn().map_err(lmdb_err)?;
-        keys.iter()
-            .map(|k| {
-                let value = self.kv_db.get(&rtxn, k).map_err(lmdb_err)?;
-                Ok(value.map(Bytes::copy_from_slice))
-            })
-            .collect()
+        let (buffer, rtxn) = self.view()?;
+        keys.iter().map(|k| self.get_in(&buffer, &rtxn, k)).collect()
+    }
+
+    /// Calls `f` for every key in `[start, end)`, in order, until it returns `false`. Returns the
+    /// revision of the data.
+    fn for_each(
+        &self,
+        start: Bound<&[u8]>,
+        end: Option<&[u8]>,
+        mut f: impl FnMut(&[u8], &[u8]) -> bool,
+    ) -> io::Result<u64> {
+        let (buffer, rtxn) = self.view()?;
+        let revision = self.revision(&buffer, &rtxn)?;
+        // Copied, so that a long scan does not block writes.
+        let changed: Vec<Change> =
+            buffer.range(start, end).map(|(k, v)| (k.clone(), v.clone())).collect();
+        drop(buffer);
+        let mut changed = changed.into_iter().peekable();
+
+        let range = (start, Bound::Unbounded::<&[u8]>);
+        for item in self.kv_db.range(&rtxn, &range).map_err(lmdb_err)? {
+            let (key, value) = item.map_err(lmdb_err)?;
+            if end.is_some_and(|end| key >= end) {
+                break;
+            }
+            while let Some((k, v)) = changed.next_if(|(k, _)| k.as_ref() < key) {
+                if let Some(v) = v
+                    && !f(&k, &v)
+                {
+                    return Ok(revision);
+                }
+            }
+            let go_on = match changed.next_if(|(k, _)| k.as_ref() == key) {
+                Some((_, Some(newer))) => f(key, &newer),
+                Some((_, None)) => true,
+                None => f(key, value),
+            };
+            if !go_on {
+                return Ok(revision);
+            }
+        }
+        for (k, v) in changed {
+            if let Some(v) = v
+                && !f(&k, &v)
+            {
+                break;
+            }
+        }
+        Ok(revision)
     }
 
     /// LMDB rejects a zero-length key as a range bound (MDB_BAD_VALSIZE). Every
@@ -442,14 +692,14 @@ impl LmdbReader {
     /// "matched nothing" result, so no call site duplicates the ScanResult shape.
     /// `scan_all` is exempt: it never constructs a start key at all (`Bound::Unbounded`).
     fn empty_key_guard(&self) -> io::Result<ScanResult> {
-        let rtxn = self.env.read_txn().map_err(lmdb_err)?;
+        let (buffer, rtxn) = self.view()?;
         Ok(ScanResult {
             entries: vec![],
-            revision: self.revision(&rtxn)?,
+            revision: self.revision(&buffer, &rtxn)?,
         })
     }
 
-    /// Single point of contact with `kv_db.range()` for every forward scan variant.
+    /// Every forward scan goes through here.
     ///
     /// Does not know or care what TTL/wire-tagging means — `filter` is a black box
     /// supplied by the caller (`db.rs`): `None` means "every entry counts, return it
@@ -470,35 +720,21 @@ impl LmdbReader {
     where
         F: Fn(&[u8]) -> Option<Vec<u8>>,
     {
-        let rtxn = self.env.read_txn().map_err(lmdb_err)?;
-        let revision = self.revision(&rtxn)?;
         let cap = limit.unwrap_or(usize::MAX);
         let mut entries = Vec::new();
-
-        let range = (start, Bound::Unbounded::<&[u8]>);
-        let iter = self.kv_db.range(&rtxn, &range).map_err(lmdb_err)?;
-
-        for result in iter {
+        let revision = self.for_each(start, end, |k, v| {
             if entries.len() >= cap {
-                break;
+                return false;
             }
-            let (k, v) = result.map_err(lmdb_err)?;
-            if let Some(e) = end
-                && k >= e
-            {
-                break;
+            let value = match &filter {
+                Some(f) => f(v).map(Bytes::from),
+                None => Some(Bytes::copy_from_slice(v)),
+            };
+            if let Some(value) = value {
+                entries.push((Bytes::copy_from_slice(k), value));
             }
-            match &filter {
-                Some(f) => {
-                    if let Some(payload) = f(v) {
-                        entries.push((Bytes::copy_from_slice(k), Bytes::from(payload)));
-                    }
-                }
-                None => {
-                    entries.push((Bytes::copy_from_slice(k), Bytes::copy_from_slice(v)));
-                }
-            }
-        }
+            entries.len() < cap
+        })?;
 
         Ok(ScanResult { entries, revision })
     }
@@ -574,16 +810,9 @@ impl LmdbReader {
             return self.empty_key_guard();
         }
 
-        let rtxn = self.env.read_txn().map_err(lmdb_err)?;
-        let revision = self.revision(&rtxn)?;
         let cap = limit.unwrap_or(usize::MAX);
-
-        let range = (Bound::Included(start), Bound::Excluded(end));
-        let iter = self.kv_db.range(&rtxn, &range).map_err(lmdb_err)?;
-
         let mut window: VecDeque<(Bytes, Bytes)> = VecDeque::new();
-        for result in iter {
-            let (k, v) = result.map_err(lmdb_err)?;
+        let revision = self.for_each(Bound::Included(start), Some(end), |k, v| {
             let candidate = match &filter {
                 Some(f) => f(v),
                 None => Some(v.to_vec()),
@@ -594,7 +823,8 @@ impl LmdbReader {
                 }
                 window.push_back((Bytes::copy_from_slice(k), Bytes::from(payload)));
             }
-        }
+            true
+        })?;
 
         let entries: Vec<_> = window.into_iter().rev().collect();
         Ok(ScanResult { entries, revision })
@@ -607,10 +837,7 @@ impl StateMachine for LmdbStateMachine {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        // Data and the applied position are committed together by each apply_chunk; writing the
-        // position again here is harmless, then force the OS to flush everything.
-        self.persist_last_applied(self.last_applied())?;
-        self.reader.env.force_sync().map_err(io::Error::other)
+        self.saver.save()
     }
 
     fn get(
@@ -634,58 +861,47 @@ impl StateMachine for LmdbStateMachine {
         chunk: &[ApplyEntry],
     ) -> io::Result<Vec<ApplyResult>> {
         self.ensure_serving()?;
-        let mut wtxn = self.reader.env.write_txn().map_err(io::Error::other)?;
-        let mut results = Vec::with_capacity(chunk.len());
-        let mut highest: Option<LogId> = None;
+        if self.saver.saving.is_poisoned() {
+            return Err(unfinished_save());
+        }
+        // Locked for the whole chunk, so a reader sees all of it or nothing. The exception is
+        // `save_within_chunk`.
+        let mut buffer = self.reader.buffer_mut();
+        if let Some(error) = buffer.failure() {
+            return Err(io::Error::other(error.to_owned()));
+        }
 
+        let mut results = Vec::with_capacity(chunk.len());
         for entry in chunk {
-            let applied = if has_valid_keys(&entry.command) {
-                self.apply_command(&mut wtxn, &entry.command).map_err(lmdb_err)?
+            // Checked for every entry: a chunk has no size limit.
+            if buffer.bytes() >= MAX_BUFFER_BYTES {
+                buffer = self.save_within_chunk(buffer)?;
+            }
+            let position = LogId {
+                index: entry.index,
+                term: entry.term,
+            };
+            let applied;
+            if has_valid_keys(&entry.command) {
+                (applied, buffer) = self.apply_command(buffer, position, &entry.command)?;
             } else {
                 warn!(index = entry.index, "Skipped an entry with an invalid key");
-                false
-            };
-            let result = if applied {
+                let nothing = Write {
+                    written_at: None,
+                    changes: Vec::new(),
+                };
+                self.add_to_buffer(&mut buffer, position, nothing);
+                applied = false;
+            }
+            results.push(if applied {
                 ApplyResult::success(entry.index)
             } else {
                 ApplyResult::failure(entry.index)
-            };
-
-            results.push(result);
-
-            highest = Some(LogId {
-                index: entry.index,
-                term: entry.term,
             });
         }
-
-        // The position is committed in the same transaction as the data, so after a crash it is
-        // exactly the last entry whose effects are in the database.
-        if let Some(log_id) = highest {
-            self.reader
-                .meta_db
-                .put(
-                    &mut wtxn,
-                    META_LAST_APPLIED_INDEX,
-                    &log_id.index.to_le_bytes(),
-                )
-                .map_err(io::Error::other)?;
-            self.reader
-                .meta_db
-                .put(
-                    &mut wtxn,
-                    META_LAST_APPLIED_TERM,
-                    &log_id.term.to_le_bytes(),
-                )
-                .map_err(io::Error::other)?;
+        if !chunk.is_empty() {
+            self.update_last_applied(buffer.position());
         }
-
-        wtxn.commit().map_err(io::Error::other)?;
-
-        if let Some(log_id) = highest {
-            self.update_last_applied(log_id);
-        }
-
         Ok(results)
     }
 
@@ -702,12 +918,17 @@ impl StateMachine for LmdbStateMachine {
         snapshot_path: std::path::PathBuf,
     ) -> io::Result<()> {
         let result = tokio::task::spawn_blocking({
+            let saver = self.saver.clone();
             let env = self.reader.env.clone();
-            let kv = self.kv;
+            let kv = self.saver.kv;
             let meta_db = self.reader.meta_db;
             let map_size = self.map_size;
             let metadata = metadata.clone();
-            move || Self::restore_blocking(env, kv, meta_db, map_size, metadata, snapshot_path)
+            move || {
+                // Otherwise a read would mix the snapshot with older unsaved writes.
+                saver.save()?;
+                Self::restore_blocking(env, kv, meta_db, map_size, metadata, snapshot_path)
+            }
         })
         .await
         .map_err(io::Error::other)?;
@@ -729,12 +950,16 @@ impl StateMachine for LmdbStateMachine {
     ) -> io::Result<LogId> {
         tokio::fs::create_dir_all(&new_snapshot_dir).await?;
 
+        let saver = self.saver.clone();
         let env = self.reader.env.clone();
         let map_size = self.map_size;
         let snapshot_dir = new_snapshot_dir.clone();
         // `apply_chunk` keeps running during the copy, so the position is read from the copy
         // itself: it was committed in the same transaction as the data the copy holds.
         let position = tokio::task::spawn_blocking(move || {
+            // The engine deletes old log entries after a snapshot, so what they wrote must be on
+            // disk first.
+            saver.save()?;
             env.copy_to_file(snapshot_dir.join("data.mdb"), CompactionOption::Enabled)
                 .map_err(io::Error::other)?;
             Self::read_snapshot_position(&snapshot_dir, map_size)
@@ -759,6 +984,11 @@ impl StateMachine for LmdbStateMachine {
 }
 
 // ---- helpers ----------------------------------------------------------------
+
+/// A save that panicked may have lost writes. Saving a newer position would skip them for good.
+fn unfinished_save() -> io::Error {
+    io::Error::other("saving applied writes did not finish")
+}
 
 fn lmdb_err(e: heed::Error) -> io::Error {
     io::Error::other(e)
@@ -789,3 +1019,7 @@ fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 #[path = "state_machine_test.rs"]
 mod state_machine_test;
+
+#[cfg(test)]
+#[path = "state_machine_save_test.rs"]
+mod state_machine_save_test;
