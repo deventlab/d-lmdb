@@ -1,6 +1,10 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -14,6 +18,7 @@ use heed::Env;
 use heed::EnvOpenOptions;
 use heed::types::Bytes as LmdbBytes;
 use prost::Message;
+use tracing::error;
 
 const DB_LOG: &str = "log";
 const DB_META: &str = "meta";
@@ -27,6 +32,11 @@ pub(crate) struct LmdbStorageEngine {
     log_db: Database<LmdbBytes, LmdbBytes>,
     meta_db: Database<LmdbBytes, LmdbBytes>,
     last_index: AtomicU64,
+    /// Entries that are not on disk yet. `flush` saves them all in one commit.
+    unsaved: Mutex<BTreeMap<u64, Entry>>,
+    /// Held while the stored log changes, so `flush` cannot bring back entries that `truncate` or
+    /// `purge` removed. Lock it before `unsaved`.
+    disk_lock: Mutex<()>,
 }
 
 impl LmdbStorageEngine {
@@ -70,7 +80,42 @@ impl LmdbStorageEngine {
             log_db,
             meta_db,
             last_index: AtomicU64::new(last_index),
+            unsaved: Mutex::default(),
+            disk_lock: Mutex::default(),
         })
+    }
+
+    fn lock_disk(&self) -> io::Result<MutexGuard<'_, ()>> {
+        self.disk_lock
+            .lock()
+            .map_err(|_| io::Error::other("a change of the Raft log did not finish"))
+    }
+
+    fn unsaved(&self) -> MutexGuard<'_, BTreeMap<u64, Entry>> {
+        // No code that holds this lock can leave the map half changed.
+        self.unsaved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn save(
+        &self,
+        entries: &BTreeMap<u64, Entry>,
+    ) -> io::Result<()> {
+        let mut wtxn = self.env.write_txn().map_err(io::Error::other)?;
+        for (index, entry) in entries {
+            self.log_db
+                .put(&mut wtxn, &index.to_be_bytes(), &entry.encode_to_vec())
+                .map_err(io::Error::other)?;
+        }
+        wtxn.commit().map_err(io::Error::other)
+    }
+}
+
+impl Drop for LmdbStorageEngine {
+    /// A normal stop keeps every entry, also those the engine did not flush.
+    fn drop(&mut self) {
+        if let Err(e) = self.flush() {
+            error!("Could not save the last Raft log entries: {e}");
+        }
     }
 }
 
@@ -80,21 +125,10 @@ impl StorageEngine for LmdbStorageEngine {
         &self,
         entries: Vec<Entry>,
     ) -> io::Result<()> {
-        if entries.is_empty() {
+        let Some(max_index) = entries.iter().map(|e| e.index).max() else {
             return Ok(());
-        }
-
-        let mut max_index = 0u64;
-        let mut wtxn = self.env.write_txn().map_err(io::Error::other)?;
-
-        for entry in &entries {
-            let key = entry.index.to_be_bytes();
-            let value = entry.encode_to_vec();
-            self.log_db.put(&mut wtxn, &key, &value).map_err(io::Error::other)?;
-            max_index = max_index.max(entry.index);
-        }
-
-        wtxn.commit().map_err(io::Error::other)?;
+        };
+        self.unsaved().extend(entries.into_iter().map(|e| (e.index, e)));
         self.last_index.fetch_max(max_index, Ordering::SeqCst);
         Ok(())
     }
@@ -103,6 +137,7 @@ impl StorageEngine for LmdbStorageEngine {
         &self,
         range: RangeInclusive<u64>,
     ) -> io::Result<Vec<Entry>> {
+        let _disk = self.lock_disk()?;
         let rtxn = self.env.read_txn().map_err(io::Error::other)?;
 
         let start = range.start().to_be_bytes();
@@ -126,6 +161,9 @@ impl StorageEngine for LmdbStorageEngine {
                 Entry::decode(v).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             entries.push(entry);
         }
+        // The engine truncates before it replaces an entry, so unsaved entries always come after the
+        // stored ones.
+        entries.extend(self.unsaved().range(range).map(|(_, e)| e.clone()));
         Ok(entries)
     }
 
@@ -133,6 +171,7 @@ impl StorageEngine for LmdbStorageEngine {
         &self,
         cutoff_index: LogId,
     ) -> io::Result<()> {
+        let _disk = self.lock_disk()?;
         // Compute end key: first key AFTER cutoff (exclusive upper bound).
         let start = 0u64.to_be_bytes();
         let end = cutoff_index.index.saturating_add(1).to_be_bytes();
@@ -153,6 +192,9 @@ impl StorageEngine for LmdbStorageEngine {
 
         wtxn.commit().map_err(io::Error::other)?;
 
+        // Only after the commit: if it fails, these entries must still be saved later.
+        self.unsaved().retain(|index, _| *index > cutoff_index.index);
+
         // If that removed every entry, none is stored any more: report 0, as a restart would.
         // Only clear it while it is still covered by the cutoff, so a newer append is kept.
         let _ = self.last_index.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
@@ -165,6 +207,7 @@ impl StorageEngine for LmdbStorageEngine {
         &self,
         from_index: u64,
     ) -> io::Result<()> {
+        let _disk = self.lock_disk()?;
         let start = from_index.to_be_bytes();
 
         let mut wtxn = self.env.write_txn().map_err(io::Error::other)?;
@@ -187,7 +230,11 @@ impl StorageEngine for LmdbStorageEngine {
             .unwrap_or(0);
 
         wtxn.commit().map_err(io::Error::other)?;
-        self.last_index.store(new_last, Ordering::SeqCst);
+        // Only after the commit, as in `purge`.
+        let mut unsaved = self.unsaved();
+        unsaved.retain(|index, _| *index < from_index);
+        let last_unsaved = unsaved.keys().next_back().copied();
+        self.last_index.store(last_unsaved.unwrap_or(new_last), Ordering::SeqCst);
         Ok(())
     }
 
@@ -231,9 +278,22 @@ impl StorageEngine for LmdbStorageEngine {
     }
 
     fn flush(&self) -> io::Result<()> {
-        // Nothing to do: every write above commits an LMDB transaction, and LMDB
-        // syncs it to disk before the commit returns.
-        Ok(())
+        // Taken first: if another thread is saving entries, wait until they are on disk.
+        let _disk = self.lock_disk()?;
+        let mut entries = std::mem::take(&mut *self.unsaved());
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        // LMDB waits for the disk before the commit returns.
+        let result = self.save(&entries);
+        if result.is_err() {
+            // Keep them, so the next flush does not report them as saved.
+            let mut unsaved = self.unsaved();
+            entries.append(&mut unsaved);
+            *unsaved = entries;
+        }
+        result
     }
 }
 

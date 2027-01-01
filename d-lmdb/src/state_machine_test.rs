@@ -322,6 +322,7 @@ async fn test_batch_with_write_time_removes_expired_keys() {
     ])
     .await
     .unwrap();
+    sm.saver.save().unwrap();
 
     assert_eq!(sm.get(b"a").unwrap(), None);
     assert_eq!(
@@ -362,6 +363,7 @@ async fn test_snapshot_install_keeps_removing_expired_keys() {
 
     let write = insert_entry(2, b"b", logged(Value::encode_raw(b"2"), 100));
     target.apply_chunk(&[write]).await.unwrap();
+    target.saver.save().unwrap();
 
     assert_eq!(target.get(b"a").unwrap(), None);
     assert_eq!(target.reader().len(), 1);

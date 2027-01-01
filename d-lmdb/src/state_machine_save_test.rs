@@ -1,0 +1,515 @@
+//! The state machine must behave the same whether its writes are already in LMDB or not.
+
+// Holding the lock keeps the background thread from saving during a test.
+#![allow(clippy::await_holding_lock)]
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
+
+use bytes::Bytes;
+use d_engine::ApplyEntry;
+use d_engine::BatchOp;
+use d_engine::Command;
+use d_engine::StateMachine;
+use d_engine::common::LogId;
+use d_engine::state_machine_test::copy_storage_dir;
+use tempfile::TempDir;
+
+use super::LmdbStateMachine;
+use super::MAX_UNSAVED_BYTES;
+use crate::config::DLmdbConfig;
+use crate::wire::Value;
+
+type Filter = fn(&[u8]) -> Option<Vec<u8>>;
+type Pairs = Vec<(String, String)>;
+
+async fn open(dir: &Path) -> LmdbStateMachine {
+    LmdbStateMachine::new(dir.join("lmdb"), &DLmdbConfig::new(dir)).await.unwrap()
+}
+
+/// What a new process finds if this one is killed now.
+async fn open_after_crash(dir: &Path) -> (LmdbStateMachine, TempDir) {
+    let image = TempDir::new().unwrap();
+    copy_storage_dir(&dir.join("lmdb"), &image.path().join("lmdb")).unwrap();
+    (open(image.path()).await, image)
+}
+
+fn entry(
+    index: u64,
+    command: Command,
+) -> ApplyEntry {
+    ApplyEntry {
+        index,
+        term: 1,
+        command,
+    }
+}
+
+fn put(
+    index: u64,
+    key: &str,
+    value: &str,
+) -> ApplyEntry {
+    entry(
+        index,
+        Command::Insert {
+            key: key.to_owned().into(),
+            value: value.to_owned().into(),
+        },
+    )
+}
+
+fn delete(
+    index: u64,
+    key: &str,
+) -> ApplyEntry {
+    entry(
+        index,
+        Command::Delete {
+            key: key.to_owned().into(),
+        },
+    )
+}
+
+fn pairs(entries: Vec<(Bytes, Bytes)>) -> Pairs {
+    let text = |b: Bytes| String::from_utf8(b.to_vec()).unwrap();
+    entries.into_iter().map(|(k, v)| (text(k), text(v))).collect()
+}
+
+fn expected(items: &[(&str, &str)]) -> Pairs {
+    items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+/// `a`, `c`, `e`, `g` are in LMDB. Then `a` is deleted, `c` changed, and `b` and `h` are new.
+#[tokio::test]
+async fn test_reads_before_the_save_return_the_newest_data() {
+    let dir = TempDir::new().unwrap();
+    let sm = open(dir.path()).await;
+    sm.apply_chunk(&[
+        put(1, "a", "1"),
+        put(2, "c", "1"),
+        put(3, "e", "1"),
+        put(4, "g", "1"),
+    ])
+    .await
+    .unwrap();
+    sm.saver.save().unwrap();
+
+    let blocked = sm.saver.saving.lock().unwrap();
+    let commits = sm.reader.env.info().last_txn_id;
+    sm.apply_chunk(&[
+        delete(5, "a"),
+        put(6, "c", "2"),
+        put(7, "b", "2"),
+        put(8, "h", "1"),
+        put(9, "h", "2"),
+        delete(10, "not-there"),
+    ])
+    .await
+    .unwrap();
+
+    let check = || {
+        let reader = sm.reader();
+        let all = expected(&[("b", "2"), ("c", "2"), ("e", "1"), ("g", "1"), ("h", "2")]);
+        assert_eq!(reader.get(b"a").unwrap(), None);
+        assert_eq!(reader.get(b"c").unwrap().unwrap(), "2");
+        assert_eq!(reader.get(b"e").unwrap().unwrap(), "1");
+        assert_eq!(
+            sm.get_multi(&["a".into(), "b".into(), "e".into()]).unwrap(),
+            [None, Some("2".into()), Some("1".into())]
+        );
+        assert_eq!(reader.len(), 5);
+
+        let scan = reader.scan_all(None, None::<Filter>).unwrap();
+        assert_eq!(scan.revision, 10);
+        assert_eq!(pairs(scan.entries), all);
+        for limit in 0..=6 {
+            let scan = reader.scan_all(Some(limit), None::<Filter>).unwrap();
+            assert_eq!(pairs(scan.entries), all[..limit.min(5)]);
+        }
+        for limit in 1..=6 {
+            let scan = reader.scan_range_rev(b"a", b"z", Some(limit), None::<Filter>).unwrap();
+            let mut last = all[5 - limit.min(5)..].to_vec();
+            last.reverse();
+            assert_eq!(pairs(scan.entries), last);
+        }
+        // The end is not included, whether it is in LMDB or not.
+        for (start, end, found) in [("b", "e", 0..2), ("c", "h", 1..4), ("d", "b", 0..0)] {
+            let scan = reader.scan_range(start.as_ref(), Some(end.as_ref()), None, None::<Filter>);
+            let found = all[found].to_vec();
+            assert_eq!(pairs(scan.unwrap().entries), found, "{start}..{end}");
+        }
+        let scan = reader.scan_prefix_bounded(b"h", None, None, None::<Filter>).unwrap();
+        assert_eq!(pairs(scan.entries), expected(&[("h", "2")]));
+        let scan = reader.scan_prefix_bounded(b"h", Some(b"h"), None, None::<Filter>).unwrap();
+        assert_eq!(pairs(scan.entries), []);
+    };
+
+    check();
+    assert_eq!(
+        sm.reader.env.info().last_txn_id,
+        commits,
+        "applying must not wait for the disk"
+    );
+    drop(blocked);
+    sm.saver.save().unwrap();
+    assert_eq!(sm.reader.env.info().last_txn_id, commits + 1);
+    check();
+}
+
+#[tokio::test]
+async fn test_compare_and_swap_sees_unsaved_writes() {
+    let dir = TempDir::new().unwrap();
+    let sm = open(dir.path()).await;
+    let _blocked = sm.saver.saving.lock().unwrap();
+    let swap = |index, expected: Option<&str>, value: &str| {
+        entry(
+            index,
+            Command::CompareAndSwap {
+                key: "lock".into(),
+                expected: expected.map(|e| e.to_owned().into()),
+                value: value.to_owned().into(),
+            },
+        )
+    };
+    let results = sm
+        .apply_chunk(&[
+            swap(1, None, "A"),
+            swap(2, None, "B"),
+            swap(3, Some("A"), "B"),
+            delete(4, "lock"),
+            swap(5, Some("B"), "C"),
+            swap(6, None, "D"),
+        ])
+        .await
+        .unwrap();
+
+    let succeeded: Vec<bool> = results.iter().map(|r| r.succeeded).collect();
+    assert_eq!(succeeded, [true, false, true, true, false, true]);
+    assert_eq!(sm.get(b"lock").unwrap().unwrap(), "D");
+}
+
+/// Small random numbers, the same on every run.
+struct Rng(u64);
+
+impl Rng {
+    fn below(
+        &mut self,
+        n: u64,
+    ) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// Random writes on a few keys, many with a TTL. The write time sometimes goes back, as after a
+/// leader change, and is sometimes missing, as in a log from v0.2.0.
+fn random_entries(
+    rng: &mut Rng,
+    count: u64,
+) -> Vec<ApplyEntry> {
+    let mut entries = Vec::new();
+    for index in 1..=count {
+        let now = 100 + index / 4;
+        let written_at = (now + rng.below(6)).saturating_sub(3);
+        let stored = |rng: &mut Rng| {
+            let payload = [b'0' + rng.below(3) as u8];
+            match rng.below(2) {
+                0 => Value::encode_raw(&payload),
+                _ => Value::encode_ttl(&payload, Some(now + rng.below(8))),
+            }
+        };
+        let with_time = rng.below(8) > 0;
+        let value = |rng: &mut Rng| -> Bytes {
+            let stored = stored(rng);
+            match with_time {
+                true => Value::add_write_time(&stored, written_at).into(),
+                false => stored.into(),
+            }
+        };
+        let key = |rng: &mut Rng| Bytes::from(format!("k{}", rng.below(6)));
+        let command = match rng.below(10) {
+            0..=2 => Command::Insert {
+                key: key(rng),
+                value: value(rng),
+            },
+            3..=7 => Command::CompareAndSwap {
+                key: key(rng),
+                expected: (rng.below(2) == 0).then(|| stored(rng).into()),
+                value: value(rng),
+            },
+            8 => Command::Delete { key: key(rng) },
+            _ => Command::Batch {
+                ops: vec![
+                    BatchOp::Insert {
+                        key: key(rng),
+                        value: value(rng),
+                    },
+                    BatchOp::Delete { key: key(rng) },
+                    BatchOp::Insert {
+                        key: key(rng),
+                        value: value(rng),
+                    },
+                ],
+            },
+        };
+        entries.push(entry(index, command));
+    }
+    entries
+}
+
+/// Every stored byte, also of expired keys.
+fn dump(sm: &LmdbStateMachine) -> Vec<(Bytes, Bytes)> {
+    sm.reader().scan_all(None, None::<Filter>).unwrap().entries
+}
+
+/// Nodes save at different moments. Each must return the same results and store the same data as a
+/// node that saves after every entry. A crash in between must not change that.
+#[tokio::test]
+async fn test_results_do_not_depend_on_when_the_node_saves_or_crashes() {
+    for seed in 1..=30u64 {
+        let mut rng = Rng(seed * 0x9E37_79B9);
+        let entries = random_entries(&mut rng, 120);
+
+        let dir = TempDir::new().unwrap();
+        let every_entry = open(dir.path()).await;
+        let mut results = Vec::new();
+        for entry in &entries {
+            let result = every_entry.apply_chunk(std::slice::from_ref(entry)).await.unwrap();
+            results.push(result[0].succeeded);
+            every_entry.saver.save().unwrap();
+        }
+
+        let dir = TempDir::new().unwrap();
+        let mut sm = open(dir.path()).await;
+        let mut images = Vec::new();
+        let mut next = 0;
+        while next < entries.len() {
+            let end = (next + 1 + rng.below(20) as usize).min(entries.len());
+            let applied = sm.apply_chunk(&entries[next..end]).await.unwrap();
+            let applied: Vec<bool> = applied.iter().map(|r| r.succeeded).collect();
+            assert_eq!(
+                applied,
+                results[next..end],
+                "seed {seed}, from entry {next}"
+            );
+            next = end;
+            match rng.below(4) {
+                0 => sm.saver.save().unwrap(),
+                1 => {
+                    let (restarted, image) =
+                        open_after_crash(images.last().map_or(dir.path(), TempDir::path)).await;
+                    sm = restarted;
+                    images.push(image);
+                    next = sm.last_applied().index as usize;
+                }
+                _ => {}
+            }
+        }
+        sm.saver.save().unwrap();
+        assert_eq!(dump(&sm), dump(&every_entry), "seed {seed}");
+    }
+}
+
+/// The position must never be newer than the data: the missing entries would then be skipped.
+#[tokio::test]
+async fn test_crash_before_the_save_returns_to_the_saved_position_and_data() {
+    let dir = TempDir::new().unwrap();
+    let sm = open(dir.path()).await;
+    sm.apply_chunk(&[put(1, "a", "1")]).await.unwrap();
+    sm.saver.save().unwrap();
+
+    let blocked = sm.saver.saving.lock().unwrap();
+    sm.apply_chunk(&[put(2, "a", "2"), put(3, "b", "2")]).await.unwrap();
+    assert_eq!(sm.last_applied().index, 3);
+
+    let (restarted, _image) = open_after_crash(dir.path()).await;
+    assert_eq!(restarted.last_applied(), LogId { index: 1, term: 1 });
+    assert_eq!(pairs(dump(&restarted)), expected(&[("a", "1")]));
+
+    restarted.apply_chunk(&[put(2, "a", "2"), put(3, "b", "2")]).await.unwrap();
+    assert_eq!(pairs(dump(&restarted)), pairs(dump(&sm)));
+    drop(blocked);
+}
+
+/// The engine deletes the log up to a snapshot, so everything in it must be on disk.
+#[tokio::test]
+async fn test_snapshot_contains_unsaved_writes_and_saves_them() {
+    let dir = TempDir::new().unwrap();
+    let sm = open(dir.path()).await;
+    sm.apply_chunk(&[put(1, "a", "1"), put(2, "b", "1")]).await.unwrap();
+
+    let last = sm.generate_snapshot_data(dir.path().join("snapshot")).await.unwrap();
+
+    assert_eq!(last, LogId { index: 2, term: 1 });
+    let (restarted, _image) = open_after_crash(dir.path()).await;
+    assert_eq!(restarted.last_applied(), last);
+    assert_eq!(pairs(dump(&restarted)), expected(&[("a", "1"), ("b", "1")]));
+}
+
+#[tokio::test]
+async fn test_snapshot_install_replaces_unsaved_writes() {
+    use d_engine::server_storage::SnapshotMetadata;
+
+    let (source_dir, target_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let source = open(source_dir.path()).await;
+    source.apply_chunk(&[put(1, "a", "1"), put(2, "a", "2")]).await.unwrap();
+    let path = source_dir.path().join("snapshot");
+    let last = source.generate_snapshot_data(path.clone()).await.unwrap();
+
+    let target = open(target_dir.path()).await;
+    target.apply_chunk(&[put(1, "old", "1")]).await.unwrap();
+    let metadata = SnapshotMetadata {
+        last_included: Some(last),
+        checksum: Bytes::from(vec![0; 32]),
+    };
+    target.apply_snapshot_from_file(&metadata, path).await.unwrap();
+    target.saver.save().unwrap();
+
+    let scan = target.reader().scan_all(None, None::<Filter>).unwrap();
+    assert_eq!(scan.revision, 2);
+    assert_eq!(pairs(scan.entries), expected(&[("a", "2")]));
+    let (restarted, _image) = open_after_crash(target_dir.path()).await;
+    assert_eq!(restarted.last_applied(), last);
+}
+
+#[tokio::test]
+async fn test_background_thread_saves_without_more_writes() {
+    let dir = TempDir::new().unwrap();
+    let sm = open(dir.path()).await;
+    for round in 1..=3 {
+        sm.apply_chunk(&[put(round, "a", "1")]).await.unwrap();
+        let started = Instant::now();
+        while open_after_crash(dir.path()).await.0.last_applied().index < round {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// A write must be readable as soon as it is applied, while the background thread saves and other
+/// threads read.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_applied_write_is_readable_at_once_while_saving() {
+    let dir = TempDir::new().unwrap();
+    let sm = Arc::new(open(dir.path()).await);
+    let stop = Arc::new(AtomicBool::new(false));
+    let saver = std::thread::spawn({
+        let (sm, stop) = (sm.clone(), stop.clone());
+        move || {
+            while !stop.load(Ordering::SeqCst) {
+                sm.saver.save().unwrap();
+            }
+        }
+    });
+    let reader = std::thread::spawn({
+        let (reader, stop) = (sm.reader(), stop.clone());
+        move || {
+            let mut last = 0;
+            while !stop.load(Ordering::SeqCst) {
+                let Some(value) = reader.get(b"a").unwrap() else {
+                    continue;
+                };
+                let value: u64 = std::str::from_utf8(&value).unwrap().parse().unwrap();
+                assert!(value >= last, "read {value} after {last}");
+                last = value;
+            }
+        }
+    });
+
+    for index in 1..=3000u64 {
+        let value = index.to_string();
+        sm.apply_chunk(&[put(index, "a", &value)]).await.unwrap();
+        assert_eq!(sm.get(b"a").unwrap().unwrap(), value);
+        let scan = sm.reader().scan_all(None, None::<Filter>).unwrap();
+        assert_eq!(scan.revision, index);
+        assert_eq!(pairs(scan.entries), expected(&[("a", &value)]));
+        if index % 10 == 0 {
+            tokio::time::sleep(Duration::from_micros(500)).await;
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    saver.join().unwrap();
+    reader.join().unwrap();
+}
+
+#[tokio::test]
+async fn test_close_and_drop_save_everything() {
+    for close in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let sm = open(dir.path()).await;
+        sm.apply_chunk(&[put(1, "a", "1")]).await.unwrap();
+        if close {
+            sm.close().unwrap();
+        } else {
+            drop(sm);
+        }
+        let (restarted, _image) = open_after_crash(dir.path()).await;
+        assert_eq!(restarted.last_applied().index, 1, "close: {close}");
+        assert_eq!(restarted.get(b"a").unwrap().unwrap(), "1");
+    }
+}
+
+/// LMDB has no space: the node must stop, and lose nothing once it has more space.
+#[tokio::test]
+async fn test_failed_save_stops_applying_and_keeps_the_saved_position() {
+    const MIB: usize = 1024 * 1024;
+    let dir = TempDir::new().unwrap();
+    let config = DLmdbConfig {
+        map_size_gb: MIB,
+        ..DLmdbConfig::new(dir.path())
+    };
+    let sm = LmdbStateMachine::new(dir.path().join("lmdb"), &config).await.unwrap();
+    sm.apply_chunk(&[put(1, "a", "1")]).await.unwrap();
+    sm.saver.save().unwrap();
+
+    let large = "x".repeat(2 * MIB);
+    sm.apply_chunk(&[put(2, "b", &large)]).await.unwrap();
+    assert!(sm.saver.save().is_err());
+
+    assert!(sm.apply_chunk(&[put(3, "c", "1")]).await.is_err());
+    assert!(sm.generate_snapshot_data(dir.path().join("snapshot")).await.is_err());
+    assert!(sm.close().is_err());
+
+    let (restarted, _image) = open_after_crash(dir.path()).await;
+    assert_eq!(restarted.last_applied().index, 1);
+    restarted.apply_chunk(&[put(2, "b", &large), put(3, "c", "1")]).await.unwrap();
+    restarted.saver.save().unwrap();
+    assert_eq!(restarted.reader().len(), 3);
+}
+
+/// A save that panicked may have lost writes. Saving a newer position would skip them for good.
+#[tokio::test]
+async fn test_panic_during_a_save_stops_the_node() {
+    let dir = TempDir::new().unwrap();
+    let sm = Arc::new(open(dir.path()).await);
+    let other = sm.clone();
+    let panicked = std::thread::spawn(move || {
+        let _saving = other.saver.saving.lock();
+        panic!("expected by this test");
+    });
+    assert!(panicked.join().is_err());
+
+    assert!(sm.apply_chunk(&[put(1, "a", "1")]).await.is_err());
+    assert!(sm.saver.save().is_err());
+}
+
+#[tokio::test]
+async fn test_unsaved_memory_is_limited() {
+    const WRITES: u64 = 100;
+    let dir = TempDir::new().unwrap();
+    let sm = open(dir.path()).await;
+    let value = "x".repeat(MAX_UNSAVED_BYTES / 20);
+    for index in 1..=WRITES {
+        sm.apply_chunk(&[put(index, "a", &value)]).await.unwrap();
+        let bytes = sm.reader.unsaved().bytes();
+        assert!(bytes <= MAX_UNSAVED_BYTES + value.len() + 1024, "{bytes}");
+    }
+    assert_eq!(sm.reader().len(), 1);
+}
