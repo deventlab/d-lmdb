@@ -1,33 +1,18 @@
-//! Value envelope: tag-prefixed binary layout for stored values.
+//! The format of a value. The state machine defines it: it needs the times in it to decide whether
+//! a key has expired. The Raft log stores these bytes without reading them.
 //!
-//! Every value written to LMDB begins with a one-byte tag that declares
-//! its layout.  Readers must call `decode` before interpreting any value;
-//! writers must call `encode_raw` or `encode_ttl` rather than writing
-//! raw bytes directly.
+//! # Stored value
 //!
-//! Wire format for d-lmdb stored keys and values.
+//! The first byte is a tag that tells the layout:
 //!
-//! # Key namespace
-//!
-//! Internal keys are prefixed with `0x00`, which is never valid as the first
-//! byte of a user key.  This lets the state machine fast-path all user traffic
-//! with a single `key[0] == 0x00` branch.
-//!
-//!   [0x00][name...]   — reserved internal key  (e.g. b"\x00batch")
-//!   [anything else]   — user key
-//!
-//! # Value envelope
-//!
-//! Every stored value begins with a one-byte tag that declares its layout:
-//!
-//!   [0x00][payload...]                         — raw value (no TTL)
-//!   [0x01][expires_at: u64 big-endian][payload...]  — TTL value
+//!   [0x00][payload...]                              no TTL
+//!   [0x01][expires_at: u64 big-endian][payload...]  TTL
 //!
 //! # Write time
 //!
-//! In the Raft log, the envelope of a written value is prefixed with the time of the write:
+//! In the Raft log, the time of the write comes first:
 //!
-//!   [0x02][written_at: u64 big-endian][envelope...]
+//!   [0x02][written_at: u64 big-endian][stored value...]
 //!
 //! All nodes use it to decide whether a key has expired, so they get the same result. It is
 //! removed before the value is stored.

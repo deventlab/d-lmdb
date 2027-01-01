@@ -76,7 +76,7 @@ impl StateMachineBuilder for LmdbStateMachineBuilder {
         {
             // No save may run during the copy, or the copy would mix two states.
             let opened = self.opened.lock().unwrap().upgrade();
-            let _saving = opened.as_ref().map(|sm| sm.saver.saving.lock().unwrap());
+            let _saving = opened.as_ref().map(|sm| sm.writer.saving.lock().unwrap());
             copy_storage_dir(&self.current_dir().join("lmdb_sm"), &image.join("lmdb_sm"))
                 .map_err(|e| EngineError::Fatal(e.to_string()))?;
         }
@@ -99,7 +99,7 @@ async fn test_lmdb_state_machine_suite() {
 }
 
 // These tests bypass Raft and drive LmdbStateMachine directly via apply_chunk.
-// Reads return the stored bytes; db.rs decodes them (see db_test.rs). Writes look at
+// Reads return the stored bytes; `DLmdb` decodes them (see db_test.rs). Writes look at
 // the TTL only to remove expired keys and to compare values.
 
 async fn make_sm() -> (LmdbStateMachine, TempDir) {
@@ -159,7 +159,7 @@ fn batch_entry(
 // LmdbStateMachine must store a `value` without a write time unchanged, for ANY write
 // command — Insert, CompareAndSwap, or Batch. This is what lets the generic
 // StateMachineTestSuite (which writes raw, unwrapped bytes directly) round-trip
-// correctly. These payloads are deliberately NOT wire-tagged and some start
+// correctly. These payloads are deliberately NOT tagged and some start
 // with bytes (0x00 / 0x01) that the old tag-parsing design would have
 // misinterpreted as a TTL/raw marker and silently stripped or rejected.
 
@@ -331,7 +331,7 @@ async fn test_batch_with_write_time_removes_expired_keys() {
     ])
     .await
     .unwrap();
-    sm.saver.save().unwrap();
+    sm.writer.save().unwrap();
 
     assert_eq!(sm.get(b"a").unwrap(), None);
     assert_eq!(
@@ -372,7 +372,7 @@ async fn test_snapshot_install_keeps_removing_expired_keys() {
 
     let write = insert_entry(2, b"b", logged(Value::encode_raw(b"2"), 100));
     target.apply_chunk(&[write]).await.unwrap();
-    target.saver.save().unwrap();
+    target.writer.save().unwrap();
 
     assert_eq!(target.get(b"a").unwrap(), None);
     assert_eq!(target.reader().len(), 1);
@@ -470,6 +470,29 @@ async fn test_scan_prefix_returns_matching_keys() {
         .unwrap();
     let keys: Vec<&[u8]> = scan.entries.iter().map(|(k, _)| k.as_ref()).collect();
     assert_eq!(keys, vec![b"user:1".as_ref(), b"user:2".as_ref()]);
+}
+
+/// The engine gets the stored bytes; only `DLmdb` decodes them.
+#[tokio::test]
+async fn test_scan_prefix_by_the_engine_returns_stored_bytes_until_closed() {
+    let (sm, _tmp) = make_sm().await;
+    let stored = Bytes::from(Value::encode_ttl(b"v", Some(1)));
+    let insert = Command::Insert {
+        key: "a/1".into(),
+        value: stored.clone(),
+    };
+    sm.apply_chunk(&[ApplyEntry {
+        index: 1,
+        term: 1,
+        command: insert,
+    }])
+    .await
+    .unwrap();
+
+    let scan = StateMachine::scan_prefix(&sm, b"a/").unwrap();
+    assert_eq!(scan.entries, [("a/1".into(), stored)]);
+    sm.close().unwrap();
+    assert!(StateMachine::scan_prefix(&sm, b"a/").is_err());
 }
 
 // ── scan_range_rev correctness tests ─────────────────────────────────────────
