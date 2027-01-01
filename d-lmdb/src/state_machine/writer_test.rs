@@ -3,6 +3,7 @@
 // Holding the lock keeps the background thread from saving during a test.
 #![allow(clippy::await_holding_lock)]
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Barrier;
@@ -339,6 +340,81 @@ async fn test_results_do_not_depend_on_when_the_node_saves_or_crashes() {
         }
         sm.writer.save().unwrap();
         assert_eq!(dump(&sm), dump(&every_entry), "seed {seed}");
+    }
+}
+
+/// Reading page by page must return the same keys whether they are saved or not. The filter hides
+/// some of them, as it does with expired keys.
+#[tokio::test]
+async fn test_pages_do_not_depend_on_what_is_saved() {
+    let filter = |value: &[u8]| (!value.ends_with(b"0")).then(|| value.to_vec());
+    for seed in 1..=20u64 {
+        let mut rng = Rng(seed * 0x9E37_79B9);
+        let entries = random_entries(&mut rng, 60);
+        let (saved_dir, dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let (saved, sm) = (open(saved_dir.path()).await, open(dir.path()).await);
+        // The write time would remove expired keys at different moments.
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|mut entry| {
+                if let Command::Insert { value, .. } = &mut entry.command {
+                    *value = Value::split_write_time(value).1.to_vec().into();
+                }
+                entry
+            })
+            .filter(|e| matches!(e.command, Command::Insert { .. } | Command::Delete { .. }))
+            .collect();
+        let (first, second) = entries.split_at(entries.len() / 2);
+        for chunk in [first, second] {
+            saved.apply_chunk(chunk).await.unwrap();
+        }
+        saved.writer.save().unwrap();
+        sm.apply_chunk(first).await.unwrap();
+        sm.writer.save().unwrap();
+        let _blocked = sm.writer.saving.lock().unwrap();
+        sm.apply_chunk(second).await.unwrap();
+
+        for limit in 1..=4 {
+            let mut after: Option<Bytes> = None;
+            loop {
+                let page = |sm: &LmdbStateMachine| {
+                    let scan = sm.reader().scan_prefix_bounded(
+                        b"k",
+                        after.as_deref(),
+                        Some(limit),
+                        Some(filter),
+                    );
+                    scan.unwrap().entries
+                };
+                let (expected, found) = (page(&saved), page(&sm));
+                assert_eq!(found, expected, "seed {seed}, limit {limit}, {after:?}");
+                let Some((last, _)) = found.last() else {
+                    break;
+                };
+                after = Some(last.clone());
+            }
+        }
+    }
+}
+
+/// The result of the filter depends on the clock, so a second call could give another answer. And
+/// a scan with a limit must not look at every write that is still in memory.
+#[tokio::test]
+async fn test_scan_calls_the_filter_once_for_each_value_it_needs() {
+    let dir = TempDir::new().unwrap();
+    let sm = open(dir.path()).await;
+    let _blocked = sm.writer.saving.lock().unwrap();
+    let chunk: Vec<_> = (100..200).map(|i| put(i, &format!("k{i}"), "v")).collect();
+    sm.apply_chunk(&chunk).await.unwrap();
+
+    for (limit, expected) in [(Some(0), 0), (Some(1), 1), (Some(7), 7), (None, 100)] {
+        let calls = Cell::new(0);
+        let filter = |value: &[u8]| {
+            calls.set(calls.get() + 1);
+            Some(value.to_vec())
+        };
+        let scan = sm.reader().scan_all(limit, Some(filter)).unwrap();
+        assert_eq!((scan.entries.len(), calls.get()), (expected, expected));
     }
 }
 
