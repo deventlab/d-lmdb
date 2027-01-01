@@ -162,10 +162,10 @@ data_dir/
 
 Applied writes stay in memory for a short time before they are saved to LMDB. No acknowledged write is lost in a crash: the Raft log already has it. You can change this in `[dlmdb]`:
 
-| Option                | Default | Meaning                                                                                                                       |
-| --------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `save_interval_ms`    | 100     | Longest time before a save starts. Longer means fewer disk flushes, but a slower restart after a crash.                       |
-| `max_write_buffer_mb` | 32      | When this much is waiting, new writes wait too. The node can use several times this memory. Lower it if memory is short. |
+| Option                | Default | Meaning                                                                                                                                                                                                                   |
+| --------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `save_interval_ms`    | 100     | How long writes are collected before a save starts. It starts earlier when many are waiting, and later if the previous save is still running. A longer time means fewer disk flushes, but a slower restart after a crash. |
+| `max_write_buffer_mb` | 32      | When this much is waiting, new writes wait too. The node can use several times this memory. Lower it if memory is short.                                                                                                  |
 
 ## Failure Behavior
 

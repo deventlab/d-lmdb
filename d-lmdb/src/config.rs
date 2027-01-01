@@ -27,9 +27,10 @@ pub(crate) struct DLmdbConfig {
     /// when it is full. Default: 1 GiB.
     pub(crate) raft_log_size: usize,
 
-    /// How long an applied write may wait before the background thread saves it to LMDB. A longer
-    /// time means fewer disk flushes, but more log entries to apply again after a crash. Nodes can
-    /// use different values. Default: 100 ms.
+    /// How long the background thread collects applied writes before it saves them to LMDB. Writes
+    /// wait longer if the previous save is still running. A longer time means fewer disk flushes, but
+    /// more log entries to apply again after a crash. Nodes can use different values. Default:
+    /// 100 ms.
     pub(crate) save_interval: Duration,
     /// With this many bytes of writes not saved yet, applying waits for a save. A save starts at a
     /// quarter of it. Memory use is higher: while a save runs, as much again can arrive, and LMDB

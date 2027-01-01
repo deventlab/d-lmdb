@@ -153,21 +153,40 @@ impl LmdbReader {
         keys.iter().map(|k| self.get_in(&buffer, &rtxn, k)).collect()
     }
 
-    /// Calls `f` for every key in `[start, end)`, in order, until it returns `false`. Returns the
-    /// revision of the data.
-    fn for_each(
+    /// Calls `f` with every key in `[start, end)` and its value, in order, until it returns `false`.
+    /// Returns the revision of the data.
+    ///
+    /// `filter` changes a value, or hides the key by returning `None`. With a
+    /// `limit`, `f` must return `false` on the `limit`-th key or earlier.
+    fn for_each<F>(
         &self,
         start: Bound<&[u8]>,
         end: Option<&[u8]>,
-        mut f: impl FnMut(&[u8], &[u8]) -> bool,
-    ) -> io::Result<u64> {
+        limit: Option<usize>,
+        filter: Option<F>,
+        mut f: impl FnMut(&[u8], Bytes) -> bool,
+    ) -> io::Result<u64>
+    where
+        F: Fn(&[u8]) -> Option<Vec<u8>>,
+    {
+        let visible = |value: &[u8]| match &filter {
+            Some(filter) => filter(value).map(Bytes::from),
+            None => Some(Bytes::copy_from_slice(value)),
+        };
         let (buffer, rtxn) = self.view()?;
         let revision = self.revision(&buffer, &rtxn)?;
         // Copied, so that a long scan does not block writes.
-        let changed: Vec<Change> =
-            buffer.range(start, end).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let changes = buffer.range(start, end);
+        let changed: Box<dyn Iterator<Item = Change>> = match limit {
+            Some(limit) => Box::new(first_changes(changes, limit, visible).into_iter()),
+            // Filtered later, without the lock: these can be many.
+            None => {
+                let all: Vec<Change> = changes.map(|(k, v)| (k.clone(), v.clone())).collect();
+                Box::new(all.into_iter().map(|(k, v)| (k, v.and_then(|v| visible(&v)))))
+            }
+        };
         drop(buffer);
-        let mut changed = changed.into_iter().peekable();
+        let mut changed = changed.peekable();
 
         let range = (start, Bound::Unbounded::<&[u8]>);
         for item in self.kv_db.range(&rtxn, &range).map_err(lmdb_err)? {
@@ -177,23 +196,24 @@ impl LmdbReader {
             }
             while let Some((k, v)) = changed.next_if(|(k, _)| k.as_ref() < key) {
                 if let Some(v) = v
-                    && !f(&k, &v)
+                    && !f(&k, v)
                 {
                     return Ok(revision);
                 }
             }
-            let go_on = match changed.next_if(|(k, _)| k.as_ref() == key) {
-                Some((_, Some(newer))) => f(key, &newer),
-                Some((_, None)) => true,
-                None => f(key, value),
+            let value = match changed.next_if(|(k, _)| k.as_ref() == key) {
+                Some((_, newer)) => newer,
+                None => visible(value),
             };
-            if !go_on {
+            if let Some(value) = value
+                && !f(key, value)
+            {
                 return Ok(revision);
             }
         }
         for (k, v) in changed {
             if let Some(v) = v
-                && !f(&k, &v)
+                && !f(&k, v)
             {
                 break;
             }
@@ -237,17 +257,11 @@ impl LmdbReader {
     {
         let cap = limit.unwrap_or(usize::MAX);
         let mut entries = Vec::new();
-        let revision = self.for_each(start, end, |k, v| {
+        let revision = self.for_each(start, end, limit, filter, |k, v| {
             if entries.len() >= cap {
                 return false;
             }
-            let value = match &filter {
-                Some(f) => f(v).map(Bytes::from),
-                None => Some(Bytes::copy_from_slice(v)),
-            };
-            if let Some(value) = value {
-                entries.push((Bytes::copy_from_slice(k), value));
-            }
+            entries.push((Bytes::copy_from_slice(k), v));
             entries.len() < cap
         })?;
 
@@ -309,8 +323,7 @@ impl LmdbReader {
 
     /// Scan keys in `[start, end)` in descending order, returning at most `limit` entries.
     ///
-    /// Scans forward with a sliding window of size `limit`, so memory usage is
-    /// O(limit), not O(range size). Full range is always traversed on disk.
+    /// Scans forward and keeps only the last `limit` entries. The full range is always read.
     pub(crate) fn scan_range_rev<F>(
         &self,
         start: &[u8],
@@ -327,23 +340,38 @@ impl LmdbReader {
 
         let cap = limit.unwrap_or(usize::MAX);
         let mut window: VecDeque<(Bytes, Bytes)> = VecDeque::new();
-        let revision = self.for_each(Bound::Included(start), Some(end), |k, v| {
-            let candidate = match &filter {
-                Some(f) => f(v),
-                None => Some(v.to_vec()),
-            };
-            if let Some(payload) = candidate {
-                if window.len() >= cap {
-                    window.pop_front();
-                }
-                window.push_back((Bytes::copy_from_slice(k), Bytes::from(payload)));
+        // The last keys are wanted, so nothing can be left out.
+        let revision = self.for_each(Bound::Included(start), Some(end), None, filter, |k, v| {
+            if window.len() >= cap {
+                window.pop_front();
             }
+            window.push_back((Bytes::copy_from_slice(k), v));
             true
         })?;
 
         let entries: Vec<_> = window.into_iter().rev().collect();
         Ok(ScanResult { entries, revision })
     }
+}
+
+/// The first changes, up to the one that gives the `limit`-th visible value. A scan with this limit
+/// never goes beyond it. The values are the visible ones; `None` hides the key.
+fn first_changes<'a>(
+    changes: impl Iterator<Item = (&'a Bytes, &'a Option<Bytes>)>,
+    limit: usize,
+    visible: impl Fn(&[u8]) -> Option<Bytes>,
+) -> Vec<Change> {
+    let mut found = 0;
+    let mut first = Vec::new();
+    for (key, value) in changes {
+        if found == limit {
+            break;
+        }
+        let value = value.as_deref().and_then(&visible);
+        found += usize::from(value.is_some());
+        first.push((key.clone(), value));
+    }
+    first
 }
 
 /// Returns the lexicographic successor of `prefix` (the smallest byte string > prefix
@@ -363,3 +391,7 @@ fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "reader_test.rs"]
+mod reader_test;
