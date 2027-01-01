@@ -23,6 +23,7 @@ use heed::Database;
 use heed::Env;
 use heed::EnvFlags;
 use heed::EnvOpenOptions;
+use heed::RoTxn;
 use heed::RwTxn;
 use heed::types::Bytes as LmdbBytes;
 use tracing::error;
@@ -37,8 +38,13 @@ use crate::wire::Value;
 
 const DB_META: &str = "meta";
 
+const META_FORMAT: &str = "format";
 const META_LAST_APPLIED_INDEX: &str = "last_applied_index";
 const META_LAST_APPLIED_TERM: &str = "last_applied_term";
+
+/// The storage format this version writes. Add 1 when the format of the stored data, or of the
+/// values in the Raft log, changes. Older versions then refuse to open the data.
+const FORMAT: u64 = 1;
 
 /// Reads the LMDB data directly, without going through d-engine. `DLmdb` keeps one, taken from
 /// the state machine before the engine owns it; a clone opens no new file, it shares the `Env`.
@@ -87,9 +93,11 @@ impl LmdbStateMachine {
 
         let (kv, meta_db, last_applied_index, last_applied_term) = {
             let mut wtxn = env.write_txn()?;
-            let kv = KvTable::open(&env, &mut wtxn)?;
             let meta_db: Database<heed::types::Str, LmdbBytes> =
                 env.create_database(&mut wtxn, Some(DB_META))?;
+            check_format(meta_db, &wtxn)?;
+            meta_db.put(&mut wtxn, META_FORMAT, &FORMAT.to_le_bytes())?;
+            let kv = KvTable::open(&env, &mut wtxn)?;
 
             let index =
                 meta_db.get(&wtxn, META_LAST_APPLIED_INDEX)?.map(u64_from_bytes).unwrap_or(0);
@@ -227,6 +235,16 @@ impl LmdbStateMachine {
         result
     }
 
+    fn snapshot_meta(
+        snap_env: &Env,
+        rtxn: &RoTxn,
+    ) -> io::Result<Database<heed::types::Str, LmdbBytes>> {
+        snap_env
+            .open_database(rtxn, Some(DB_META))
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("snapshot missing meta database"))
+    }
+
     /// Reads the applied position stored in a copied database.
     fn read_snapshot_position(
         snapshot_dir: &std::path::Path,
@@ -234,10 +252,7 @@ impl LmdbStateMachine {
     ) -> io::Result<LogId> {
         Self::with_snapshot_env(snapshot_dir, map_size, |snap_env| {
             let rtxn = snap_env.read_txn().map_err(io::Error::other)?;
-            let meta_db: Database<heed::types::Str, LmdbBytes> = snap_env
-                .open_database(&rtxn, Some(DB_META))
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::other("snapshot missing meta database"))?;
+            let meta_db = Self::snapshot_meta(snap_env, &rtxn)?;
             let read = |key| -> io::Result<u64> {
                 Ok(meta_db
                     .get(&rtxn, key)
@@ -264,6 +279,8 @@ impl LmdbStateMachine {
     ) -> io::Result<()> {
         Self::with_snapshot_env(&snapshot_path, map_size, |snap_env| {
             let snap_rtxn = snap_env.read_txn().map_err(io::Error::other)?;
+            check_format(Self::snapshot_meta(snap_env, &snap_rtxn)?, &snap_rtxn)
+                .map_err(io::Error::other)?;
             let snap_kv: Database<LmdbBytes, LmdbBytes> = snap_env
                 .open_database(&snap_rtxn, Some(DB_KV))
                 .map_err(io::Error::other)?
@@ -296,6 +313,26 @@ impl LmdbStateMachine {
         })?;
         info!(?snapshot_path, "Snapshot applied");
         Ok(())
+    }
+}
+
+/// Returns an error if a newer version wrote this data, or if the format number is damaged. Data from
+/// v0.2.0 has no format number.
+fn check_format(
+    meta_db: Database<heed::types::Str, LmdbBytes>,
+    txn: &RoTxn,
+) -> crate::Result<()> {
+    let Some(stored) = meta_db.get(txn, META_FORMAT)? else {
+        return Ok(());
+    };
+    match stored.try_into().map(u64::from_le_bytes) {
+        Ok(stored) if stored <= FORMAT => Ok(()),
+        Ok(stored) => Err(crate::Error::Storage(format!(
+            "the data has format {stored}, but this d-lmdb supports up to {FORMAT}; use a newer d-lmdb version"
+        ))),
+        Err(_) => Err(crate::Error::Storage(
+            "the format number of the data is damaged".into(),
+        )),
     }
 }
 
@@ -373,7 +410,7 @@ impl LmdbReader {
     /// scan never reports a position newer or older than the entries it returns.
     fn revision(
         &self,
-        rtxn: &heed::RoTxn,
+        rtxn: &RoTxn,
     ) -> io::Result<u64> {
         Ok(self
             .meta_db

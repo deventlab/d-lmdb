@@ -9,7 +9,7 @@ v0.2.0 and v0.3.0 nodes cannot run in the same cluster: v0.2.0 does not understa
 3. Stop all nodes.
 4. Upgrade all nodes, then start them.
 
-Do not go back to v0.2.0 with the same data.
+Do not go back to v0.2.0 with the same data: it starts without an error, but values can be lost. From v0.3.0 on, d-lmdb does not open data in a format newer than it supports. If you see this error, use a newer d-lmdb version.
 
 If you use TTL, keep the clocks of all nodes in sync, for example with NTP.
 
