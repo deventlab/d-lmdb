@@ -359,3 +359,119 @@ fn store_format(
     txn.commit().unwrap();
     env.prepare_for_closing().wait();
 }
+
+/// Every read must return the value as it was written, without the header that d-lmdb stores, and
+/// must not return an expired key.
+#[tokio::test]
+async fn test_every_read_returns_the_written_values_and_no_expired_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_single_node(dir.path()).await.unwrap();
+    assert!(db.is_empty());
+    for (key, value) in [
+        ("order:1", "paid"),
+        ("order:2", "sent"),
+        ("order:4", "done"),
+    ] {
+        db.put(key, value).await.unwrap();
+    }
+    db.put_with_ttl("order:3", "late", 0).await.unwrap();
+    assert!(!db.is_empty());
+
+    let found: Vec<_> = db
+        .get_multi(&["order:2", "order:3", "none", "order:1"])
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        found,
+        [Some("sent".into()), None, None, Some("paid".into())]
+    );
+
+    assert_eq!(
+        db.get_linearizable("order:1").await.unwrap().unwrap(),
+        "paid"
+    );
+    assert_eq!(db.get_lease("order:1").await.unwrap().unwrap(), "paid");
+    for key in ["order:3", "none"] {
+        assert_eq!(db.get_linearizable(key).await.unwrap(), None, "{key}");
+        assert_eq!(db.get_lease(key).await.unwrap(), None, "{key}");
+    }
+
+    let (first, second, last) = (
+        ("order:1", "paid"),
+        ("order:2", "sent"),
+        ("order:4", "done"),
+    );
+    let check = |scan: d_lmdb::Result<d_engine::ScanResult>, expected: &[(&str, &str)]| {
+        let found = scan.unwrap().entries;
+        let expected: Vec<(bytes::Bytes, bytes::Bytes)> = expected
+            .iter()
+            .map(|(k, v)| (k.to_string().into(), v.to_string().into()))
+            .collect();
+        assert_eq!(found, expected);
+    };
+    // The end is not included.
+    check(
+        db.scan_range("order:1", "order:5", None),
+        &[first, second, last],
+    );
+    check(db.scan_range("order:1", "order:4", None), &[first, second]);
+    check(db.scan_range("order:1", "order:5", Some(1)), &[first]);
+    check(
+        db.scan_range_rev("order:1", "order:5", None),
+        &[last, second, first],
+    );
+    check(db.scan_range_rev("order:1", "order:4", Some(1)), &[second]);
+    // The next page starts after the last key of the page before.
+    check(
+        db.scan_prefix("order:", Some(b"order:1"), Some(1)),
+        &[second],
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_single_node_reports_itself_as_leader_and_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_single_node_with(dir.path(), "max_value_bytes = 10").await.unwrap();
+    assert!(db.is_leader());
+    assert_eq!(db.leader().unwrap().leader_id, 1);
+    assert_eq!(
+        db.cluster_info().members.into_iter().collect::<Vec<u32>>(),
+        [1]
+    );
+    assert_eq!(db.max_value_bytes(), 10);
+    db.close().await.unwrap();
+}
+
+/// `open` has no config file, so its port is fixed. The test starts itself again with a free port
+/// in the environment.
+#[test]
+fn test_open_without_config_file_keeps_data_after_reopen() {
+    const PORT: &str = "RAFT__CLUSTER__LISTEN_ADDRESS";
+    if std::env::var(PORT).is_err() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_open_without_config_file_keeps_data_after_reopen",
+            ])
+            .env(PORT, format!("127.0.0.1:{port}"))
+            .env_remove("CONFIG_PATH")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("1 passed"), "{output:?}");
+        return;
+    }
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        for (found, next) in [(None, "1"), (Some("1".into()), "2")] {
+            let db = DLmdb::open(dir.path()).await.unwrap();
+            db.wait_ready(Duration::from_secs(20)).await.unwrap();
+            assert_eq!(db.get_linearizable("k").await.unwrap(), found);
+            db.put("k", next).await.unwrap();
+            db.close().await.unwrap();
+        }
+    });
+}
