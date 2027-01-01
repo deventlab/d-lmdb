@@ -42,6 +42,8 @@ RUN groupadd -g 1000 appuser \
 
 COPY --from=builder /app/target/release/d-lmdb-server /usr/local/bin/d-lmdb-server
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+# The LMDB license must come with the program.
+COPY NOTICES LICENSE-APACHE LICENSE-MIT /usr/share/doc/d-lmdb/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 # 9081: Raft inter-node RPC. 8080: HTTP client API. Both configurable via the

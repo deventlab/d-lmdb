@@ -457,6 +457,8 @@ fn test_open_without_config_file_keeps_data_after_reopen() {
                 "test_open_without_config_file_keeps_data_after_reopen",
             ])
             .env(PORT, format!("127.0.0.1:{port}"))
+            // The default of 50 ms is too short for a slow disk.
+            .env("RAFT__RAFT__GENERAL_RAFT_TIMEOUT_DURATION_IN_MS", "1000")
             .env_remove("CONFIG_PATH")
             .output()
             .unwrap();

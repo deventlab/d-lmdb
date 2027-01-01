@@ -2,7 +2,7 @@
 name = "d-lmdb"
 version = "0.2.0"
 edition = "2024"
-description = "Example implementation demonstrating how d-engine (Raft) adds distributed replication to LMDB, an embedded key-value store"
+description = "Embedded key-value store for Rust: LMDB with Raft replication"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/DEventLab/d-lmdb"
 keywords = ["raft", "distributed", "key-value", "lmdb", "consensus"]

@@ -4,8 +4,8 @@ Thank you for your interest in d-lmdb!
 
 ## Scope
 
-d-lmdb shows how d-engine (Raft) turns an embedded LMDB store into a
-replicated one. It targets **fault tolerance, not horizontal scaling**
+d-lmdb is an embedded LMDB store that is replicated by d-engine (Raft).
+It targets **fault tolerance, not horizontal scaling**
 — LMDB stays single-writer, single-node storage; d-engine only adds
 replication on top.
 
