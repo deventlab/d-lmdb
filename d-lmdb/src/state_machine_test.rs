@@ -10,14 +10,21 @@ use d_engine::StateMachine;
 use d_engine::state_machine_test::StateMachineBuilder;
 use d_engine::state_machine_test::StateMachineTestSuite;
 use d_engine::state_machine_test::copy_storage_dir;
+use heed::Env;
 use heed::EnvOpenOptions;
+use heed::RwTxn;
 use heed::types::Bytes as LmdbBytes;
+use heed::types::Str;
 use tempfile::TempDir;
 
 use crate::config::DLmdbConfig;
 use crate::config::LMDB_MAX_KEY_BYTES;
 use crate::kv_table::DB_KV;
+use crate::state_machine::DB_META;
+use crate::state_machine::FORMAT;
 use crate::state_machine::LmdbStateMachine;
+use crate::state_machine::META_FORMAT;
+use crate::state_machine::u64_from_bytes;
 use crate::wire::Value;
 
 struct LmdbStateMachineBuilder {
@@ -631,6 +638,124 @@ async fn test_apply_snapshot_from_file_closes_snapshot_env() {
         heed::env_closing_event(&canonical).is_none(),
         "the snapshot env at {canonical:?} is still open after the install"
     );
+}
+
+// ── Storage format (#34) ─────────────────────────────────────────────────────
+
+const NEWER: u64 = FORMAT + 1;
+
+/// Runs `f` on the LMDB files in `dir`, then closes them.
+fn edit_files<T>(
+    dir: &std::path::Path,
+    f: impl FnOnce(&Env, &mut RwTxn) -> T,
+) -> T {
+    let env = unsafe { EnvOpenOptions::new().max_dbs(3).open(dir).unwrap() };
+    let mut txn = env.write_txn().unwrap();
+    let result = f(&env, &mut txn);
+    txn.commit().unwrap();
+    env.prepare_for_closing().wait();
+    result
+}
+
+fn set_format(
+    env: &Env,
+    txn: &mut RwTxn,
+    format: u64,
+) {
+    let meta = env.create_database::<Str, LmdbBytes>(txn, Some(DB_META)).unwrap();
+    meta.put(txn, META_FORMAT, &format.to_le_bytes()).unwrap();
+}
+
+fn stored_format(sm: &LmdbStateMachine) -> Option<u64> {
+    let txn = sm.reader.env.read_txn().unwrap();
+    sm.reader.meta_db.get(&txn, META_FORMAT).unwrap().map(u64_from_bytes)
+}
+
+#[tokio::test]
+async fn test_open_new_data_stores_the_format_and_opens_again() {
+    let (sm, tmp) = make_sm().await;
+    assert_eq!(stored_format(&sm), Some(FORMAT));
+    drop(sm);
+
+    let config = DLmdbConfig::new(tmp.path());
+    let sm = LmdbStateMachine::new(tmp.path().join("lmdb"), &config).await.unwrap();
+    assert_eq!(stored_format(&sm), Some(FORMAT));
+}
+
+/// v0.2.0 did not store a format.
+#[tokio::test]
+async fn test_open_data_from_v0_2_0_stores_the_format_and_keeps_the_data() {
+    let value = Value::encode_raw(b"1");
+
+    let (sm, _tmp) = upgraded_sm(Some(&value)).await;
+
+    assert_eq!(stored_format(&sm), Some(FORMAT));
+    assert_eq!(sm.get(b"a").unwrap(), Some(Bytes::from(value)));
+}
+
+#[tokio::test]
+async fn test_open_newer_format_returns_error_and_changes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("lmdb");
+    std::fs::create_dir(&dir).unwrap();
+    edit_files(&dir, |env, txn| {
+        let kv = env.create_database::<LmdbBytes, LmdbBytes>(txn, Some(DB_KV)).unwrap();
+        kv.put(txn, b"a", &Value::encode_ttl(b"1", Some(100))).unwrap();
+        set_format(env, txn, NEWER);
+    });
+    let before = std::fs::read(dir.join("data.mdb")).unwrap();
+
+    let error = LmdbStateMachine::new(dir.clone(), &DLmdbConfig::new(tmp.path()))
+        .await
+        .unwrap_err();
+
+    let message = error.to_string();
+    assert!(message.contains(&format!("format {NEWER}")), "{message}");
+    assert!(message.contains(&format!("up to {FORMAT}")), "{message}");
+    assert!(std::fs::read(dir.join("data.mdb")).unwrap() == before);
+}
+
+/// A damaged number must not count as an old format, or startup would overwrite it.
+#[tokio::test]
+async fn test_open_unreadable_format_returns_error() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("lmdb");
+    std::fs::create_dir(&dir).unwrap();
+    edit_files(&dir, |env, txn| {
+        let meta = env.create_database::<Str, LmdbBytes>(txn, Some(DB_META)).unwrap();
+        meta.put(txn, META_FORMAT, &[2]).unwrap();
+    });
+
+    let result = LmdbStateMachine::new(dir, &DLmdbConfig::new(tmp.path())).await;
+
+    assert!(matches!(result, Err(crate::Error::Storage(_))));
+}
+
+/// The node would otherwise replace its data with data it may misread.
+#[tokio::test]
+async fn test_apply_snapshot_newer_format_returns_error_and_keeps_the_data() {
+    use d_engine::server_storage::SnapshotMetadata;
+
+    let (source, tmp) = make_sm().await;
+    source.apply_chunk(&[insert_entry(5, b"a", b"new".to_vec())]).await.unwrap();
+    let dir = tmp.path().join("snapshot");
+    let last = source.generate_snapshot_data(dir.clone()).await.unwrap();
+    edit_files(&dir, |env, txn| set_format(env, txn, NEWER));
+
+    let (target, _tmp) = make_sm().await;
+    target.apply_chunk(&[insert_entry(1, b"a", b"old".to_vec())]).await.unwrap();
+    let metadata = SnapshotMetadata {
+        last_included: Some(last),
+        checksum: Bytes::from(vec![0; 32]),
+    };
+    let error = target.apply_snapshot_from_file(&metadata, dir).await.unwrap_err();
+
+    assert!(
+        error.to_string().contains(&format!("format {NEWER}")),
+        "{error}"
+    );
+    assert_eq!(target.get(b"a").unwrap(), Some(Bytes::from("old")));
+    assert_eq!(target.last_applied().index, 1);
 }
 
 // ── Entries that LMDB cannot store ───────────────────────────────────────────

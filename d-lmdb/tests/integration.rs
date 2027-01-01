@@ -271,3 +271,75 @@ async fn scan_all_excludes_expired_ttl_keys() {
 
     db.close().await.unwrap();
 }
+
+/// The check must run before Raft starts, so that nothing reads or changes the Raft log either.
+#[tokio::test]
+async fn test_open_data_of_a_newer_version_returns_error_and_changes_nothing() {
+    let written = tempfile::tempdir().unwrap();
+    let db = open_single_node(written.path()).await.unwrap();
+    db.put("a", "1").await.unwrap();
+    db.close().await.unwrap();
+
+    // This process still has the files open, so work on a copy.
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["data/lmdb/data.mdb", "data/raft/data.mdb"];
+    for file in files {
+        let copy = dir.path().join(file);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::copy(written.path().join(file), copy).unwrap();
+    }
+    store_format(&dir.path().join("data/lmdb"), 99);
+    let read = || files.map(|file| std::fs::read(dir.path().join(file)).unwrap());
+    let before = read();
+
+    let error = open_single_node(dir.path()).await.err().expect("newer data is refused");
+
+    assert!(matches!(error, d_lmdb::Error::Storage(_)), "{error}");
+    assert!(read() == before);
+}
+
+/// A newer version may also store the Raft log in a new way, so opening it could change it.
+#[tokio::test]
+async fn test_open_data_of_a_newer_version_does_not_open_the_raft_log() {
+    let written = tempfile::tempdir().unwrap();
+    let db = open_single_node(written.path()).await.unwrap();
+    db.close().await.unwrap();
+
+    // Without a Raft log here, opening it would create the directory.
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(data_dir.join("lmdb")).unwrap();
+    std::fs::copy(
+        written.path().join("data/lmdb/data.mdb"),
+        data_dir.join("lmdb/data.mdb"),
+    )
+    .unwrap();
+    store_format(&data_dir.join("lmdb"), 99);
+
+    let from_path = DLmdb::open(&data_dir).await.err();
+    assert!(matches!(from_path, Some(d_lmdb::Error::Storage(_))));
+    assert!(!data_dir.join("raft").exists(), "opened by `open`");
+
+    let from_file = open_single_node(dir.path()).await.err();
+    assert!(matches!(from_file, Some(d_lmdb::Error::Storage(_))));
+    assert!(
+        !data_dir.join("raft").exists(),
+        "opened by `open_from_file`"
+    );
+}
+
+fn store_format(
+    lmdb_dir: &std::path::Path,
+    format: u64,
+) {
+    use heed::types::Bytes;
+    use heed::types::Str;
+
+    let env = unsafe { heed::EnvOpenOptions::new().max_dbs(3).open(lmdb_dir).unwrap() };
+    let mut txn = env.write_txn().unwrap();
+    let meta = env.open_database::<Str, Bytes>(&txn, Some("meta")).unwrap().unwrap();
+    assert!(meta.get(&txn, "format").unwrap().is_some());
+    meta.put(&mut txn, "format", &format.to_le_bytes()).unwrap();
+    txn.commit().unwrap();
+    env.prepare_for_closing().wait();
+}
