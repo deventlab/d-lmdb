@@ -156,8 +156,9 @@ impl LmdbReader {
     /// Calls `f` with every key in `[start, end)` and its value, in order, until it returns `false`.
     /// Returns the revision of the data.
     ///
-    /// `filter` changes a value, or hides the key by returning `None`. With a
-    /// `limit`, `f` must return `false` on the `limit`-th key or earlier.
+    /// `filter` returns the part of the value to read, or hides the key by returning `None`. It must
+    /// return a slice of its input; another slice panics. With a `limit`, `f` must return `false`
+    /// on the `limit`-th key or earlier.
     fn for_each<F>(
         &self,
         start: Bound<&[u8]>,
@@ -167,15 +168,20 @@ impl LmdbReader {
         mut f: impl FnMut(&[u8], Bytes) -> bool,
     ) -> io::Result<u64>
     where
-        F: Fn(&[u8]) -> Option<Vec<u8>>,
+        F: Fn(&[u8]) -> Option<&[u8]>,
     {
-        let visible = |value: &[u8]| match &filter {
-            Some(filter) => filter(value).map(Bytes::from),
+        // An unsaved value is shared, not copied: this can run under the lock.
+        let visible = |value: &Bytes| match &filter {
+            Some(filter) => filter(value).map(|part| value.slice_ref(part)),
+            None => Some(value.clone()),
+        };
+        let visible_saved = |value| match &filter {
+            Some(filter) => filter(value).map(Bytes::copy_from_slice),
             None => Some(Bytes::copy_from_slice(value)),
         };
         let (buffer, rtxn) = self.view()?;
         let revision = self.revision(&buffer, &rtxn)?;
-        // Copied, so that a long scan does not block writes.
+        // A copy of the list, not of the values, so that a long scan does not block writes.
         let changes = buffer.range(start, end);
         let changed: Box<dyn Iterator<Item = Change>> = match limit {
             Some(limit) => Box::new(first_changes(changes, limit, visible).into_iter()),
@@ -203,7 +209,7 @@ impl LmdbReader {
             }
             let value = match changed.next_if(|(k, _)| k.as_ref() == key) {
                 Some((_, newer)) => newer,
-                None => visible(value),
+                None => visible_saved(value),
             };
             if let Some(value) = value
                 && !f(key, value)
@@ -221,12 +227,11 @@ impl LmdbReader {
         Ok(revision)
     }
 
-    /// LMDB rejects a zero-length key as a range bound (MDB_BAD_VALSIZE). Every
-    /// scan method that takes a caller-supplied start/prefix must guard on it
-    /// before touching `kv_db` — this is the single place that constructs the
-    /// "matched nothing" result, so no call site duplicates the ScanResult shape.
-    /// `scan_all` is exempt: it never constructs a start key at all (`Bound::Unbounded`).
-    fn empty_key_guard(&self) -> io::Result<ScanResult> {
+    /// A result without entries, and the current revision.
+    ///
+    /// LMDB rejects a zero-length key as a range bound (MDB_BAD_VALSIZE), so every scan method that
+    /// takes a start or a prefix must return this for an empty one. `scan_all` has no start key.
+    fn empty_result(&self) -> io::Result<ScanResult> {
         let (buffer, rtxn) = self.view()?;
         Ok(ScanResult {
             entries: vec![],
@@ -253,14 +258,15 @@ impl LmdbReader {
         filter: Option<F>,
     ) -> io::Result<ScanResult>
     where
-        F: Fn(&[u8]) -> Option<Vec<u8>>,
+        F: Fn(&[u8]) -> Option<&[u8]>,
     {
+        if limit == Some(0) {
+            return self.empty_result();
+        }
+
         let cap = limit.unwrap_or(usize::MAX);
         let mut entries = Vec::new();
         let revision = self.for_each(start, end, limit, filter, |k, v| {
-            if entries.len() >= cap {
-                return false;
-            }
             entries.push((Bytes::copy_from_slice(k), v));
             entries.len() < cap
         })?;
@@ -277,10 +283,10 @@ impl LmdbReader {
         filter: Option<F>,
     ) -> io::Result<ScanResult>
     where
-        F: Fn(&[u8]) -> Option<Vec<u8>>,
+        F: Fn(&[u8]) -> Option<&[u8]>,
     {
         if start.is_empty() {
-            return self.empty_key_guard();
+            return self.empty_result();
         }
 
         self.scan_range_core(Bound::Included(start), end, limit, filter)
@@ -293,7 +299,7 @@ impl LmdbReader {
         filter: Option<F>,
     ) -> io::Result<ScanResult>
     where
-        F: Fn(&[u8]) -> Option<Vec<u8>>,
+        F: Fn(&[u8]) -> Option<&[u8]>,
     {
         self.scan_range_core(Bound::Unbounded, None, limit, filter)
     }
@@ -307,10 +313,10 @@ impl LmdbReader {
         filter: Option<F>,
     ) -> io::Result<ScanResult>
     where
-        F: Fn(&[u8]) -> Option<Vec<u8>>,
+        F: Fn(&[u8]) -> Option<&[u8]>,
     {
         if prefix.is_empty() {
-            return self.empty_key_guard();
+            return self.empty_result();
         }
 
         let end = next_prefix(prefix);
@@ -332,10 +338,10 @@ impl LmdbReader {
         filter: Option<F>,
     ) -> io::Result<ScanResult>
     where
-        F: Fn(&[u8]) -> Option<Vec<u8>>,
+        F: Fn(&[u8]) -> Option<&[u8]>,
     {
-        if start.is_empty() {
-            return self.empty_key_guard();
+        if start.is_empty() || limit == Some(0) {
+            return self.empty_result();
         }
 
         let cap = limit.unwrap_or(usize::MAX);
@@ -359,7 +365,7 @@ impl LmdbReader {
 fn first_changes<'a>(
     changes: impl Iterator<Item = (&'a Bytes, &'a Option<Bytes>)>,
     limit: usize,
-    visible: impl Fn(&[u8]) -> Option<Bytes>,
+    visible: impl Fn(&Bytes) -> Option<Bytes>,
 ) -> Vec<Change> {
     let mut found = 0;
     let mut first = Vec::new();
@@ -367,7 +373,7 @@ fn first_changes<'a>(
         if found == limit {
             break;
         }
-        let value = value.as_deref().and_then(&visible);
+        let value = value.as_ref().and_then(&visible);
         found += usize::from(value.is_some());
         first.push((key.clone(), value));
     }

@@ -387,8 +387,8 @@ async fn test_snapshot_install_keeps_removing_expired_keys() {
 // filter, return everything verbatim" — what the generic conformance suite
 // relies on. TTL-specific filter behavior belongs to db_test.rs.
 
-fn only_long_values(v: &[u8]) -> Option<Vec<u8>> {
-    if v.len() > 1 { Some(v.to_vec()) } else { None }
+fn only_long_values(v: &[u8]) -> Option<&[u8]> {
+    if v.len() > 1 { Some(v) } else { None }
 }
 
 #[tokio::test]
@@ -396,7 +396,7 @@ async fn test_scan_all_without_filter_returns_values_verbatim() {
     let (sm, _tmp) = make_sm().await;
     sm.apply_chunk(&[insert_entry(1, b"k1", vec![0x00, 0x41])]).await.unwrap();
 
-    let scan = sm.reader().scan_all(None, None::<fn(&[u8]) -> Option<Vec<u8>>>).unwrap();
+    let scan = sm.reader().scan_all(None, None::<fn(&[u8]) -> Option<&[u8]>>).unwrap();
     assert_eq!(scan.entries.len(), 1);
     assert_eq!(scan.entries[0].1, Bytes::from(vec![0x00, 0x41]));
 }
@@ -448,7 +448,7 @@ async fn test_scan_prefix_returns_empty_for_empty_prefix() {
 
     let scan = sm
         .reader()
-        .scan_prefix_bounded(b"", None, None, None::<fn(&[u8]) -> Option<Vec<u8>>>)
+        .scan_prefix_bounded(b"", None, None, None::<fn(&[u8]) -> Option<&[u8]>>)
         .unwrap();
     assert_eq!(scan.entries.len(), 0);
 }
@@ -466,7 +466,7 @@ async fn test_scan_prefix_returns_matching_keys() {
 
     let scan = sm
         .reader()
-        .scan_prefix_bounded(b"user:", None, None, None::<fn(&[u8]) -> Option<Vec<u8>>>)
+        .scan_prefix_bounded(b"user:", None, None, None::<fn(&[u8]) -> Option<&[u8]>>)
         .unwrap();
     let keys: Vec<&[u8]> = scan.entries.iter().map(|(k, _)| k.as_ref()).collect();
     assert_eq!(keys, vec![b"user:1".as_ref(), b"user:2".as_ref()]);
@@ -508,7 +508,7 @@ async fn test_scan_range_rev_returns_empty_for_empty_start() {
 
     let scan = sm
         .reader()
-        .scan_range_rev(b"", b"z", None, None::<fn(&[u8]) -> Option<Vec<u8>>>)
+        .scan_range_rev(b"", b"z", None, None::<fn(&[u8]) -> Option<&[u8]>>)
         .unwrap();
     assert_eq!(scan.entries.len(), 0);
 }
@@ -526,12 +526,7 @@ async fn test_scan_range_rev_returns_keys_in_descending_order() {
 
     let scan = sm
         .reader()
-        .scan_range_rev(
-            b"log:",
-            b"log:~",
-            None,
-            None::<fn(&[u8]) -> Option<Vec<u8>>>,
-        )
+        .scan_range_rev(b"log:", b"log:~", None, None::<fn(&[u8]) -> Option<&[u8]>>)
         .unwrap();
     let keys: Vec<&[u8]> = scan.entries.iter().map(|(k, _)| k.as_ref()).collect();
     assert_eq!(
@@ -557,7 +552,7 @@ async fn test_scan_range_rev_respects_limit() {
             b"log:",
             b"log:~",
             Some(2),
-            None::<fn(&[u8]) -> Option<Vec<u8>>>,
+            None::<fn(&[u8]) -> Option<&[u8]>>,
         )
         .unwrap();
     let keys: Vec<&[u8]> = scan.entries.iter().map(|(k, _)| k.as_ref()).collect();

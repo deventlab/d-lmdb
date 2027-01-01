@@ -27,6 +27,7 @@ CLAUDE.md
 # wherever they end up (belt-and-suspenders alongside the directory ignores above).
 **/data/
 **/db/
+!/d-lmdb/src/db/
 **/logs/
 **/*.mdb
 

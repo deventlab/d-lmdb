@@ -554,13 +554,13 @@ fn encode_raw_now(payload: &[u8]) -> Vec<u8> {
 /// a "tag byte" or "expires_at" is. `None` drops the entry (expired, or an
 /// unrecognized/corrupt tag); `Some(payload)` keeps it, already stripped of
 /// the wire envelope.
-fn decode_for_scan(raw: &[u8]) -> Option<Vec<u8>> {
+fn decode_for_scan(raw: &[u8]) -> Option<&[u8]> {
     match Value::decode(raw) {
-        Ok(Value::Raw(payload)) => Some(payload.to_vec()),
+        Ok(Value::Raw(payload)) => Some(payload),
         Ok(Value::Ttl {
             expires_at,
             payload,
-        }) if expires_at > unix_now_secs() => Some(payload.to_vec()),
+        }) if expires_at > unix_now_secs() => Some(payload),
         _ => None,
     }
 }
