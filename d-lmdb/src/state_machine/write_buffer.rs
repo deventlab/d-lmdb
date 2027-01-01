@@ -9,7 +9,7 @@ use std::ops::Bound;
 use bytes::Bytes;
 use d_engine::common::LogId;
 
-use crate::kv_table::expires_at;
+use crate::state_machine::kv_table::expires_at;
 
 #[cfg(test)]
 #[path = "write_buffer_test.rs"]

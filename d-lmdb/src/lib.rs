@@ -31,14 +31,8 @@
 mod config;
 mod db;
 mod error;
-mod kv_table;
-mod lock;
+mod raft_log;
 mod state_machine;
-mod storage_engine;
-mod time;
-mod watch;
-mod wire;
-mod write_buffer;
 
 pub use d_engine::BatchOp;
 pub use d_engine::ClientApiError;
@@ -48,7 +42,6 @@ pub use d_engine::LeaderInfo;
 pub use d_engine::WatchEvent;
 pub use d_engine::WatchEventType;
 pub use db::DLmdb;
+pub use db::Watcher;
 pub use error::Error;
 pub use error::Result;
-pub(crate) use time::*;
-pub use watch::Watcher;

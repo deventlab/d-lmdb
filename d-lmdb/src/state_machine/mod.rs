@@ -39,13 +39,18 @@ use tracing::warn;
 
 use crate::config::DLmdbConfig;
 use crate::config::LMDB_MAX_KEY_BYTES;
-use crate::kv_table::DB_KV;
-use crate::kv_table::KvTable;
-use crate::wire::Value;
-use crate::write_buffer::Batch;
-use crate::write_buffer::Change;
-use crate::write_buffer::Write;
-use crate::write_buffer::WriteBuffer;
+use crate::state_machine::kv_table::DB_KV;
+use crate::state_machine::kv_table::KvTable;
+use crate::state_machine::write_buffer::Batch;
+use crate::state_machine::write_buffer::Change;
+use crate::state_machine::write_buffer::Write;
+use crate::state_machine::write_buffer::WriteBuffer;
+
+mod kv_table;
+mod value;
+mod write_buffer;
+
+pub(crate) use value::Value;
 
 const DB_META: &str = "meta";
 
@@ -1019,5 +1024,5 @@ fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
 mod state_machine_test;
 
 #[cfg(test)]
-#[path = "state_machine_save_test.rs"]
-mod state_machine_save_test;
+#[path = "writer_test.rs"]
+mod writer_test;

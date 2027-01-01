@@ -4,7 +4,7 @@ use d_engine::WatchEventType;
 
 use super::decode_event;
 use crate::Error;
-use crate::wire::Value;
+use crate::state_machine::Value;
 
 fn event(
     event_type: WatchEventType,

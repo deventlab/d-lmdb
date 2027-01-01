@@ -19,13 +19,13 @@ use tempfile::TempDir;
 
 use crate::config::DLmdbConfig;
 use crate::config::LMDB_MAX_KEY_BYTES;
-use crate::kv_table::DB_KV;
 use crate::state_machine::DB_META;
 use crate::state_machine::FORMAT;
 use crate::state_machine::LmdbStateMachine;
 use crate::state_machine::META_FORMAT;
+use crate::state_machine::kv_table::DB_KV;
 use crate::state_machine::u64_from_bytes;
-use crate::wire::Value;
+use crate::state_machine::value::Value;
 
 struct LmdbStateMachineBuilder {
     temp_dir: TempDir,

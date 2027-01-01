@@ -8,7 +8,7 @@ use super::DB_KV;
 use super::KvTable;
 use super::MAX_REMOVED_PER_WRITE;
 use crate::config::LMDB_MAX_KEY_BYTES;
-use crate::wire::Value;
+use crate::state_machine::value::Value;
 
 fn open_env() -> (Env, TempDir) {
     let dir = tempfile::tempdir().unwrap();

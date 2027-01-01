@@ -33,8 +33,8 @@
 //! removed before the value is stored.
 
 #[cfg(test)]
-#[path = "values_test.rs"]
-mod values_test;
+#[path = "value_test.rs"]
+mod value_test;
 
 const TAG_RAW: u8 = 0x00;
 const TAG_TTL: u8 = 0x01;

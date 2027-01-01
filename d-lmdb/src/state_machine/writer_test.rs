@@ -22,7 +22,7 @@ use tempfile::TempDir;
 
 use super::LmdbStateMachine;
 use crate::config::DLmdbConfig;
-use crate::wire::Value;
+use crate::state_machine::value::Value;
 
 type Filter = fn(&[u8]) -> Option<Vec<u8>>;
 type Pairs = Vec<(String, String)>;
