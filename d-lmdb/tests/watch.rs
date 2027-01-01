@@ -179,6 +179,24 @@ async fn test_watch_prefix_without_slashes_returns_error() {
     db.close().await.unwrap();
 }
 
+/// In a log, you must be able to see what a watcher watches.
+#[tokio::test]
+async fn test_watcher_debug_output_shows_key_and_kind() {
+    let (_dir, db) = open_node("").await;
+    for (watcher, is_prefix) in [
+        (db.watch("/tasks/"), false),
+        (db.watch_prefix("/tasks/"), true),
+    ] {
+        let output = format!("{:?}", watcher.unwrap());
+        assert!(output.contains("/tasks/"), "{output}");
+        assert!(
+            output.contains(&format!("is_prefix: {is_prefix}")),
+            "{output}"
+        );
+    }
+    db.close().await.unwrap();
+}
+
 /// Waiting for an event or a timer: when the timer fires first, no event is lost.
 #[tokio::test]
 async fn test_watch_recv_interrupted_in_select_loses_no_event() {

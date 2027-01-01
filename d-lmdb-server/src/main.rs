@@ -93,3 +93,7 @@ async fn main() -> std::io::Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "main_test.rs"]
+mod main_test;

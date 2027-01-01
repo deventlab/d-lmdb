@@ -212,9 +212,9 @@ fn test_internal_error_category_fallback_is_internal_error() {
 // ── replace_port ─────────────────────────────────────────────────────────────
 //
 // Pure function, no LOCAL_HTTP_PORT global involved — the leader_hint tests
-// above rely on that global being unset for the whole test binary (no test
-// calls set_local_http_port, so fallback is deterministic); these test the
-// actual rewrite logic in isolation instead.
+// above need that global to be unset. Run the tests with nextest: it gives each
+// test its own process, so the tests that start the server cannot set it here.
+// These test the actual rewrite logic in isolation instead.
 
 #[test]
 fn test_replace_port_keeps_scheme_prefix() {
