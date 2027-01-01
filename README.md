@@ -1,6 +1,6 @@
 # d-lmdb
 
-![status](https://img.shields.io/badge/status-experimental-orange)
+![status](https://img.shields.io/badge/status-beta-yellow)
 [![CI](https://github.com/deventlab/d-lmdb/actions/workflows/ci.yml/badge.svg)](https://github.com/deventlab/d-lmdb/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/deventlab/d-lmdb/graph/badge.svg)](https://codecov.io/gh/deventlab/d-lmdb)
 [![Docker Pulls](https://img.shields.io/docker/pulls/deventlab/d-lmdb)](https://hub.docker.com/r/deventlab/d-lmdb)
@@ -9,9 +9,7 @@
 
 ## What This Is
 
-d-lmdb demonstrates [d-engine](https://github.com/DEventLab/d-engine)'s core capability: adding distributed, strongly-consistent replication to an existing embedded storage engine.
-
-The broader point: **d-engine adds an optional replicated write path to storage engines and applications.** — LMDB is one possible example.
+d-lmdb is a key-value store that keeps a copy of your data on every node. It uses [LMDB](https://www.symas.com/lmdb) for storage and [d-engine](https://github.com/DEventLab/d-engine) for replication. Use it inside your Rust program, or as a server over HTTP.
 
 ## Choose your path
 
@@ -46,7 +44,13 @@ The broader point: **d-engine adds an optional replicated write path to storage 
 
 ## Project Status
 
-Early-stage and evolving — intended for evaluation, experimentation, and community feedback. Not yet extensively validated in production. Issues, discussions, forks, and PRs are welcome.
+**Beta.** Ready to try in your project. The API can still change before 1.0.
+
+- **Tested here:** nodes killed again and again with `kill -9` while clients write, a full Raft log, restarts and snapshots.
+- **Tested in d-engine, with its own storage:** network partitions, frozen nodes and power loss. See its [guarantees](https://github.com/DEventLab/d-engine/blob/main/GUARANTEES.md).
+- **Not tested yet with d-lmdb itself:** power loss, network partitions and frozen nodes.
+
+Test it with your own workload before you store important data. Issues, discussions, and PRs are welcome.
 
 ## License
 
