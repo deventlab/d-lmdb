@@ -32,7 +32,7 @@ enum Command {
     },
 }
 
-/// Only the section d-lmdb-server itself cares about — d-lmdb's own `[cluster]`/`[lmdb]`
+/// Only the section d-lmdb-server itself cares about — d-lmdb's own `[cluster]`/`[dlmdb]`
 /// sections in the same file are parsed separately by `DLmdb::open_from_file`.
 #[derive(Deserialize)]
 struct RootConfig {

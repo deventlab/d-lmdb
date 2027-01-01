@@ -38,6 +38,7 @@ mod storage_engine;
 mod time;
 mod watch;
 mod wire;
+mod write_buffer;
 
 pub use d_engine::BatchOp;
 pub use d_engine::ClientApiError;

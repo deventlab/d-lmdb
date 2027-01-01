@@ -29,6 +29,7 @@ The broader point: **d-engine adds an optional replicated write path to storage 
 ## What this solves
 
 - **Replication → High Availability.** d-engine adds an optional replicated write path, turning a single-node embedded store into a quorum-tolerant system.
+- **Durable writes.** A write returns success only after a majority of nodes have it on disk, in the Raft log.
 
 ## What this doesn't solve
 

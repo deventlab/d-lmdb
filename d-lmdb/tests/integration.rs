@@ -11,14 +11,14 @@ async fn open_single_node(dir: &std::path::Path) -> d_lmdb::Result<DLmdb> {
 
 async fn open_single_node_with(
     dir: &std::path::Path,
-    lmdb_options: &str,
+    options: &str,
 ) -> d_lmdb::Result<DLmdb> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let config_path = dir.join("d-lmdb.toml");
     std::fs::write(
         &config_path,
         format!(
-            "[cluster]\nnode_id = 1\nlisten_address = \"127.0.0.1:{port}\"\n\n[lmdb]\ndata_dir = {:?}\n{lmdb_options}\n\n[raft]\ngeneral_raft_timeout_duration_in_ms = 1000\n",
+            "[cluster]\nnode_id = 1\nlisten_address = \"127.0.0.1:{port}\"\n\n[dlmdb]\ndata_dir = {:?}\n{options}\n\n[raft]\ngeneral_raft_timeout_duration_in_ms = 1000\n",
             dir.join("data")
         ),
     )?;
@@ -219,6 +219,22 @@ async fn delete_works_for_keys_over_a_lowered_limit() {
 
 // ── TTL semantics ──
 
+/// A write removes expired keys from disk a moment after it returns.
+async fn wait_for_len(
+    db: &DLmdb,
+    len: usize,
+) {
+    let started = std::time::Instant::now();
+    while db.len() != len {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{} keys left",
+            db.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn put_with_ttl_returns_value_before_expiry() {
     let dir = tempfile::tempdir().unwrap();
@@ -248,7 +264,7 @@ async fn put_with_ttl_expires_and_is_physically_removed() {
     // gone, not just logically expired but still sitting in LMDB.
     assert!(!db.exists(b"session:1").unwrap());
     db.put(b"other", b"v").await.unwrap();
-    assert_eq!(db.len(), 1);
+    wait_for_len(&db, 1).await;
 
     db.close().await.unwrap();
 }

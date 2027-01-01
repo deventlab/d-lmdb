@@ -1,16 +1,14 @@
+use std::time::Duration;
+
 use super::DLmdbConfig;
 use super::LMDB_MAX_KEY_BYTES;
 
 const MIB: usize = 1024 * 1024;
 
-fn load(lmdb_options: &str) -> crate::Result<DLmdbConfig> {
+fn load(options: &str) -> crate::Result<DLmdbConfig> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("d-lmdb.toml");
-    std::fs::write(
-        &path,
-        format!("[lmdb]\ndata_dir = \"data\"\n{lmdb_options}\n"),
-    )
-    .unwrap();
+    std::fs::write(&path, format!("[dlmdb]\ndata_dir = \"data\"\n{options}\n")).unwrap();
     DLmdbConfig::from_file(&path)
 }
 
@@ -32,6 +30,38 @@ fn test_config_raft_log_size_not_set_is_one_gib() {
 #[test]
 fn test_config_raft_log_size_zero_is_rejected() {
     assert!(load("raft_log_size_mb = 0").is_err());
+}
+
+#[test]
+fn test_config_save_options_set_in_file_are_used() {
+    let config = load("save_interval_ms = 20\nmax_write_buffer_mb = 8").unwrap();
+    assert_eq!(config.save_interval, Duration::from_millis(20));
+    assert_eq!(config.max_write_buffer, 8 * MIB);
+}
+
+#[test]
+fn test_config_save_options_not_set_are_the_same_with_and_without_a_file() {
+    for config in [load("").unwrap(), DLmdbConfig::new("data")] {
+        assert_eq!(config.save_interval, Duration::from_millis(100));
+        assert_eq!(config.max_write_buffer, 32 * MIB);
+    }
+}
+
+/// The section was called `[lmdb]` in v0.2.0. Ignoring it would start a node without its settings.
+#[test]
+fn test_config_old_section_name_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d-lmdb.toml");
+    std::fs::write(&path, "[lmdb]\ndata_dir = \"data\"\n").unwrap();
+    let error = DLmdbConfig::from_file(&path).err().expect("rejected");
+    assert!(error.to_string().contains("dlmdb"), "{error}");
+}
+
+/// 0 would mean a disk flush for every write, or a thread that never rests.
+#[test]
+fn test_config_save_options_zero_are_rejected() {
+    assert!(load("save_interval_ms = 0").is_err());
+    assert!(load("max_write_buffer_mb = 0").is_err());
 }
 
 #[test]

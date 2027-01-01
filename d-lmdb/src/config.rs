@@ -1,6 +1,7 @@
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use config::Config;
 use config::ConfigError;
@@ -26,6 +27,15 @@ pub(crate) struct DLmdbConfig {
     /// when it is full. Default: 1 GiB.
     pub(crate) raft_log_size: usize,
 
+    /// How long an applied write may wait before the background thread saves it to LMDB. A longer
+    /// time means fewer disk flushes, but more log entries to apply again after a crash. Nodes can
+    /// use different values. Default: 100 ms.
+    pub(crate) save_interval: Duration,
+    /// With this many bytes of writes not saved yet, applying waits for a save. A save starts at a
+    /// quarter of it. Memory use is higher: while a save runs, as much again can arrive, and LMDB
+    /// keeps every page it changes in memory. Default: 32 MiB.
+    pub(crate) max_write_buffer: usize,
+
     /// Maximum accepted key size in bytes, from 1 to 511. Default: 511.
     pub(crate) max_key_bytes: usize,
     /// Maximum accepted value size in bytes. Default: 1MB.
@@ -39,6 +49,8 @@ impl DLmdbConfig {
             data_dir: data_path.as_ref().to_path_buf(),
             map_size_gb: 10 * 1024 * 1024 * 1024, //10 GiB
             raft_log_size: mib_to_bytes(default_raft_log_size_mb()),
+            save_interval: millis(default_save_interval_ms()),
+            max_write_buffer: mib_to_bytes(default_max_write_buffer_mb()),
             max_key_bytes: default_max_key_bytes(),
             max_value_bytes: default_max_value_bytes(),
         }
@@ -55,29 +67,35 @@ impl DLmdbConfig {
             .add_source(File::with_name(path_str))
             .build()?
             .try_deserialize()?;
-        let max_key_bytes = root.lmdb.max_key_bytes;
+        let max_key_bytes = root.dlmdb.max_key_bytes;
         if !(1..=LMDB_MAX_KEY_BYTES).contains(&max_key_bytes) {
             return Err(Error::ConfigError(ConfigError::Message(format!(
                 "max_key_bytes must be from 1 to {LMDB_MAX_KEY_BYTES}, got {max_key_bytes}"
             ))));
         }
         Ok(Self {
-            data_dir: root.lmdb.data_dir,
-            map_size_gb: root.lmdb.map_size_gb * 1024 * 1024 * 1024,
-            raft_log_size: mib_to_bytes(root.lmdb.raft_log_size_mb),
+            data_dir: root.dlmdb.data_dir,
+            map_size_gb: root.dlmdb.map_size_gb * 1024 * 1024 * 1024,
+            raft_log_size: mib_to_bytes(root.dlmdb.raft_log_size_mb),
+            save_interval: millis(root.dlmdb.save_interval_ms),
+            max_write_buffer: mib_to_bytes(root.dlmdb.max_write_buffer_mb),
             max_key_bytes,
-            max_value_bytes: root.lmdb.max_value_bytes,
+            max_value_bytes: root.dlmdb.max_value_bytes,
         })
     }
 }
 
 #[derive(Deserialize)]
-struct LmdbFileSection {
+struct DLmdbFileSection {
     data_dir: PathBuf,
     #[serde(default = "default_map_size_gb")]
     map_size_gb: usize,
     #[serde(default = "default_raft_log_size_mb")]
     raft_log_size_mb: NonZeroU32,
+    #[serde(default = "default_save_interval_ms")]
+    save_interval_ms: NonZeroU32,
+    #[serde(default = "default_max_write_buffer_mb")]
+    max_write_buffer_mb: NonZeroU32,
     #[serde(default = "default_max_key_bytes")]
     max_key_bytes: usize,
     #[serde(default = "default_max_value_bytes")]
@@ -86,7 +104,7 @@ struct LmdbFileSection {
 
 #[derive(Deserialize)]
 struct DLmdbFileRoot {
-    lmdb: LmdbFileSection,
+    dlmdb: DLmdbFileSection,
 }
 
 fn default_map_size_gb() -> usize {
@@ -96,6 +114,20 @@ fn default_map_size_gb() -> usize {
 /// default 1 GiB
 fn default_raft_log_size_mb() -> NonZeroU32 {
     const { NonZeroU32::new(1024).unwrap() }
+}
+
+/// default 100 ms
+fn default_save_interval_ms() -> NonZeroU32 {
+    const { NonZeroU32::new(100).unwrap() }
+}
+
+/// default 32 MiB
+fn default_max_write_buffer_mb() -> NonZeroU32 {
+    const { NonZeroU32::new(32).unwrap() }
+}
+
+fn millis(ms: NonZeroU32) -> Duration {
+    Duration::from_millis(ms.get().into())
 }
 
 fn mib_to_bytes(mib: NonZeroU32) -> usize {

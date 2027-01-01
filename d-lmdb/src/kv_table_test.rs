@@ -71,7 +71,7 @@ fn test_remove_expired_removes_up_to_and_including_the_write_time() {
 
     let left: Vec<_> = [b"a", b"b", b"c", b"d"]
         .into_iter()
-        .filter(|key| table.get(&txn, *key).unwrap().is_some())
+        .filter(|key| table.values.get(&txn, *key).unwrap().is_some())
         .collect();
     assert_eq!(left, [b"c", b"d"]);
     assert_eq!(listed(&table, &txn), [(257, b"c".to_vec())]);
@@ -102,7 +102,7 @@ fn test_longest_key_can_expire() {
 
     table.remove_expired(&mut txn, 1).unwrap();
 
-    assert_eq!(table.get(&txn, &key).unwrap(), None);
+    assert_eq!(table.values.get(&txn, &key).unwrap(), None);
 }
 
 /// Data from v0.2.0 has no expiry list. Without it, those keys would stay on disk forever.

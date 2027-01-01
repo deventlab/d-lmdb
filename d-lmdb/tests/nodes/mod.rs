@@ -36,7 +36,7 @@ pub async fn open_nodes(
             &config,
             format!(
                 "[cluster]\nnode_id = {id}\nlisten_address = \"{address}\"\n\
-                 initial_cluster = [{}]\n\n[lmdb]\ndata_dir = {:?}\nmap_size_gb = 1\n\n\
+                 initial_cluster = [{}]\n\n[dlmdb]\ndata_dir = {:?}\nmap_size_gb = 1\n\n\
                  [raft]\ngeneral_raft_timeout_duration_in_ms = 1000\n\n\
                  [raft.watch]\n{watch_config}\n",
                 members.join(", "),

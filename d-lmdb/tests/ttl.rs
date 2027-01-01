@@ -119,6 +119,22 @@ async fn test_compare_and_swap_expired_key_with_its_old_value_refused() {
     db.close().await.unwrap();
 }
 
+/// A write removes expired keys from disk a moment after it returns.
+async fn wait_for_len(
+    db: &DLmdb,
+    len: usize,
+) {
+    let started = std::time::Instant::now();
+    while db.len() != len {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{} keys left",
+            db.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Expired keys that nobody reads must not fill the disk.
 #[tokio::test]
 async fn test_expired_keys_never_read_removed_by_later_writes() {
@@ -129,7 +145,7 @@ async fn test_expired_keys_never_read_removed_by_later_writes() {
 
     db.put("b", "1").await.unwrap();
 
-    assert_eq!(db.len(), 1);
+    wait_for_len(&db, 1).await;
     db.close().await.unwrap();
 }
 

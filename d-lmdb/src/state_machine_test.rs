@@ -31,6 +31,8 @@ struct LmdbStateMachineBuilder {
     temp_dir: TempDir,
     // How many times `build()` ran: every build gets its own directory.
     builds: std::sync::atomic::AtomicUsize,
+    // `Weak`, so that a test can still drop it.
+    opened: std::sync::Mutex<std::sync::Weak<LmdbStateMachine>>,
 }
 
 impl LmdbStateMachineBuilder {
@@ -38,6 +40,7 @@ impl LmdbStateMachineBuilder {
         Self {
             temp_dir: TempDir::new().expect("temp dir"),
             builds: std::sync::atomic::AtomicUsize::new(0),
+            opened: Default::default(),
         }
     }
 
@@ -49,9 +52,10 @@ impl LmdbStateMachineBuilder {
 
     async fn open_current(&self) -> Result<Arc<dyn StateMachine>, EngineError> {
         let config = DLmdbConfig::new(self.temp_dir.path());
-        Ok(Arc::new(
-            LmdbStateMachine::new(self.current_dir().join("lmdb_sm"), &config).await?,
-        ))
+        let sm =
+            Arc::new(LmdbStateMachine::new(self.current_dir().join("lmdb_sm"), &config).await?);
+        *self.opened.lock().unwrap() = Arc::downgrade(&sm);
+        Ok(sm)
     }
 }
 
@@ -69,8 +73,13 @@ impl StateMachineBuilder for LmdbStateMachineBuilder {
     async fn build_from_crash_image(&self) -> Result<Option<Arc<dyn StateMachine>>, EngineError> {
         // Under `temp_dir`, so the image is removed with the builder even if copying fails.
         let image = TempDir::new_in(self.temp_dir.path()).expect("temp dir").keep();
-        copy_storage_dir(&self.current_dir().join("lmdb_sm"), &image.join("lmdb_sm"))
-            .map_err(|e| EngineError::Fatal(e.to_string()))?;
+        {
+            // No save may run during the copy, or the copy would mix two states.
+            let opened = self.opened.lock().unwrap().upgrade();
+            let _saving = opened.as_ref().map(|sm| sm.saver.saving.lock().unwrap());
+            copy_storage_dir(&self.current_dir().join("lmdb_sm"), &image.join("lmdb_sm"))
+                .map_err(|e| EngineError::Fatal(e.to_string()))?;
+        }
         let config = DLmdbConfig::new(&image);
         let sm = LmdbStateMachine::new(image.join("lmdb_sm"), &config).await?;
         Ok(Some(Arc::new(sm)))
@@ -322,6 +331,7 @@ async fn test_batch_with_write_time_removes_expired_keys() {
     ])
     .await
     .unwrap();
+    sm.saver.save().unwrap();
 
     assert_eq!(sm.get(b"a").unwrap(), None);
     assert_eq!(
@@ -362,6 +372,7 @@ async fn test_snapshot_install_keeps_removing_expired_keys() {
 
     let write = insert_entry(2, b"b", logged(Value::encode_raw(b"2"), 100));
     target.apply_chunk(&[write]).await.unwrap();
+    target.saver.save().unwrap();
 
     assert_eq!(target.get(b"a").unwrap(), None);
     assert_eq!(target.reader().len(), 1);
