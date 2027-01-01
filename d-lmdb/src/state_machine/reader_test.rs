@@ -10,7 +10,7 @@ fn test_first_changes_stops_after_the_limit() {
     let changes: Vec<(Bytes, Option<Bytes>)> =
         (0..1000).map(|i| (key(i), (i > 0).then(|| i.to_string().into()))).collect();
     let first = |limit| {
-        let visible = |v: &[u8]| (v != b"1").then(|| Bytes::copy_from_slice(v));
+        let visible = |v: &Bytes| (v != "1").then(|| v.clone());
         first_changes(changes.iter().map(|(k, v)| (k, v)), limit, visible)
     };
 

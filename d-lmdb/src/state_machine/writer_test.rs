@@ -25,8 +25,20 @@ use crate::config::DLmdbConfig;
 use crate::state_machine::LmdbStateMachine;
 use crate::state_machine::value::Value;
 
-type Filter = fn(&[u8]) -> Option<Vec<u8>>;
+type Filter = fn(&[u8]) -> Option<&[u8]>;
+
 type Pairs = Vec<(String, String)>;
+
+/// Runs `filter` and counts the calls.
+fn counted(
+    calls: &Cell<usize>,
+    filter: Filter,
+) -> impl Fn(&[u8]) -> Option<&[u8]> {
+    move |value| {
+        calls.set(calls.get() + 1);
+        filter(value)
+    }
+}
 
 const MIB: usize = 1024 * 1024;
 
@@ -156,7 +168,7 @@ async fn test_reads_before_the_save_return_the_newest_data() {
             let scan = reader.scan_all(Some(limit), None::<Filter>).unwrap();
             assert_eq!(pairs(scan.entries), all[..limit.min(5)]);
         }
-        for limit in 1..=6 {
+        for limit in 0..=6 {
             let scan = reader.scan_range_rev(b"a", b"z", Some(limit), None::<Filter>).unwrap();
             let mut last = all[5 - limit.min(5)..].to_vec();
             last.reverse();
@@ -347,7 +359,7 @@ async fn test_results_do_not_depend_on_when_the_node_saves_or_crashes() {
 /// some of them, as it does with expired keys.
 #[tokio::test]
 async fn test_pages_do_not_depend_on_what_is_saved() {
-    let filter = |value: &[u8]| (!value.ends_with(b"0")).then(|| value.to_vec());
+    let filter: Filter = |value| (!value.ends_with(b"0")).then_some(value);
     for seed in 1..=20u64 {
         let mut rng = Rng(seed * 0x9E37_79B9);
         let entries = random_entries(&mut rng, 60);
@@ -409,12 +421,59 @@ async fn test_scan_calls_the_filter_once_for_each_value_it_needs() {
 
     for (limit, expected) in [(Some(0), 0), (Some(1), 1), (Some(7), 7), (None, 100)] {
         let calls = Cell::new(0);
-        let filter = |value: &[u8]| {
-            calls.set(calls.get() + 1);
-            Some(value.to_vec())
-        };
-        let scan = sm.reader().scan_all(limit, Some(filter)).unwrap();
+        let scan = sm.reader().scan_all(limit, Some(counted(&calls, |v| Some(v)))).unwrap();
         assert_eq!((scan.entries.len(), calls.get()), (expected, expected));
+    }
+}
+
+/// A scan with limit 0 needs only the revision. It must not read the data: with many expired keys
+/// that would be the whole database.
+#[tokio::test]
+async fn test_scan_with_limit_zero_reads_no_values() {
+    let dir = TempDir::new().unwrap();
+    let sm = open(dir.path()).await;
+    let chunk: Vec<_> = (1..=100).map(|i| put(i, &format!("k{i}"), "v")).collect();
+    sm.apply_chunk(&chunk).await.unwrap();
+    sm.writer.save().unwrap();
+
+    let calls = Cell::new(0);
+    let hide = counted(&calls, |_| None);
+    let forward = sm.reader().scan_all(Some(0), Some(&hide)).unwrap();
+    let reverse = sm.reader().scan_range_rev(b"k", b"l", Some(0), Some(&hide)).unwrap();
+    for scan in [forward, reverse] {
+        assert_eq!(
+            (scan.entries.len(), scan.revision, calls.get()),
+            (0, 100, 0)
+        );
+    }
+}
+
+/// A scan looks at unsaved values under the lock, also at some that it does not return. Copying
+/// large values there would block applying.
+#[tokio::test]
+async fn test_scan_does_not_copy_unsaved_values() {
+    let dir = TempDir::new().unwrap();
+    let sm = open(dir.path()).await;
+    let _blocked = sm.writer.saving.lock().unwrap();
+    sm.apply_chunk(&[put(1, "k", "value")]).await.unwrap();
+
+    let stored = sm.reader().get(b"k").unwrap().unwrap();
+    for limit in [Some(1), None] {
+        let scan = sm.reader().scan_all(limit, None::<Filter>).unwrap();
+        assert_eq!(
+            scan.entries[0].1.as_ptr(),
+            stored.as_ptr(),
+            "limit {limit:?}"
+        );
+
+        let without_first: Filter = |value| Some(&value[1..]);
+        let scan = sm.reader().scan_all(limit, Some(without_first)).unwrap();
+        assert_eq!(scan.entries[0].1, stored[1..]);
+        assert_eq!(
+            scan.entries[0].1.as_ptr(),
+            stored[1..].as_ptr(),
+            "limit {limit:?}"
+        );
     }
 }
 

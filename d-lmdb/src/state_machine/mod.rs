@@ -252,7 +252,7 @@ impl StateMachine for LmdbStateMachine {
         // conformance test suite calls directly — must stay byte-transparent.
         self.ensure_serving()?;
         self.reader
-            .scan_prefix_bounded(prefix, None, None, None::<fn(&[u8]) -> Option<Vec<u8>>>)
+            .scan_prefix_bounded(prefix, None, None, None::<fn(&[u8]) -> Option<&[u8]>>)
     }
 }
 
