@@ -6,6 +6,8 @@
 #   disk.sh restore   bring the disk back with only the data it had at the cut
 #   disk.sh remove    unmount the disk and delete it
 set -eu
+# Every command is short. Ctrl-C must not stop it halfway, or parts of the disk stay behind.
+trap '' INT TERM
 
 # Containers share the kernel, so each one needs its own name.
 NAME=d-lmdb-power-loss-$(hostname)
@@ -52,8 +54,11 @@ restore)
     mount $DEVICE "$MOUNT"
     ;;
 remove)
-    umount "$MOUNT" || true
-    dmsetup remove --noudevsync $NAME || true
+    # A stop in the middle of a cut leaves the disk suspended, and umount would hang.
+    dmsetup resume --noudevsync $NAME || true
+    # After Ctrl-C the nodes may still be stopping. Linux then removes the disk when they are gone.
+    umount --lazy "$MOUNT" || true
+    dmsetup remove --noudevsync --deferred $NAME || true
     losetup -d "$(cat $STATE)" || true
     rm -f $IMAGE $STATE
     ;;

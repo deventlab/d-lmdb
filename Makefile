@@ -163,7 +163,7 @@ test: check install-tools docker-cve-check
 power-loss-test:
 	@docker build -q -t d-lmdb-power-loss power-loss-test
 	@docker run --rm --init --privileged -w /src -v "$(CURDIR)":/src:ro -v d-lmdb-power-loss:/cache \
-		-e NO_SYNC -e D_LMDB_CRASH_ROUNDS d-lmdb-power-loss power-loss-test/run.sh
+		-e TINI_KILL_PROCESS_GROUP=1 -e NO_SYNC -e D_LMDB_CRASH_ROUNDS d-lmdb-power-loss power-loss-test/run.sh
 
 # ============================================================================
 # DOCUMENTATION
