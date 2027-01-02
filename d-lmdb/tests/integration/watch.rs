@@ -1,7 +1,5 @@
 //! What an application sees through `watch`, `watch_prefix` and `watch_leader`.
 
-mod nodes;
-
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,11 +12,12 @@ use d_lmdb::WatchEventType::Delete;
 use d_lmdb::WatchEventType::Progress;
 use d_lmdb::WatchEventType::Put;
 use d_lmdb::Watcher;
-use nodes::DEADLINE;
-use nodes::open_nodes;
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use tokio::time::timeout;
+
+use crate::nodes::DEADLINE;
+use crate::nodes::open_nodes;
 
 async fn open_node(watch_config: &str) -> (TempDir, DLmdb) {
     let dir = tempfile::tempdir().unwrap();

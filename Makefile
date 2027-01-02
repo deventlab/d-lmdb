@@ -36,6 +36,8 @@ DOCKER_LOCAL_TAG ?= d-lmdb-server:local
 DOCKER_REMOTE_TAG ?= deventlab/d-lmdb:latest
 COMPOSE_TAG ?= d-lmdb-server:compose
 
+POWER_LOSS_DIR := d-lmdb/tests/robustness/power_loss
+
 RED := \033[0;31m
 GREEN := \033[0;32m
 YELLOW := \033[1;33m
@@ -161,9 +163,9 @@ test: check install-tools docker-cve-check
 
 ## Cut the power of three nodes while clients write (needs Docker)
 power-loss-test:
-	@docker build -q -t d-lmdb-power-loss power-loss-test
+	@docker build -q -t d-lmdb-power-loss $(POWER_LOSS_DIR)
 	@docker run --rm --init --privileged -w /src -v "$(CURDIR)":/src:ro -v d-lmdb-power-loss:/cache \
-		-e TINI_KILL_PROCESS_GROUP=1 -e NO_SYNC -e D_LMDB_CRASH_ROUNDS d-lmdb-power-loss power-loss-test/run.sh
+		-e TINI_KILL_PROCESS_GROUP=1 -e NO_SYNC -e D_LMDB_CRASH_ROUNDS d-lmdb-power-loss $(POWER_LOSS_DIR)/run.sh
 
 # ============================================================================
 # DOCUMENTATION
