@@ -2,17 +2,16 @@
 //!
 //! A TTL of 0 has expired as soon as it is written, so most tests do not have to wait.
 
-mod nodes;
-
 use std::time::Duration;
 
 use bytes::Bytes;
 use d_lmdb::DLmdb;
-use nodes::DEADLINE;
-use nodes::open_nodes;
 use tempfile::TempDir;
 use tokio::time::sleep;
 use tokio::time::timeout;
+
+use crate::nodes::DEADLINE;
+use crate::nodes::open_nodes;
 
 async fn open_node() -> (TempDir, DLmdb) {
     let dir = tempfile::tempdir().unwrap();

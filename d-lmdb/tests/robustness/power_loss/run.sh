@@ -5,12 +5,14 @@ set -eu
 export D_LMDB_TEST_DISK=/mnt/power-loss
 export CARGO_TARGET_DIR=/cache/target CARGO_HOME=/cache/cargo
 here=$(dirname "$0")
+test=power_loss::test_acked_writes_power_lost_on_all_nodes_survive
 run_test() {
-    cargo test --locked -p d-lmdb --test cluster_crash -- \
-        --ignored --exact --nocapture test_acked_writes_power_lost_on_all_nodes_survive
+    cargo test --locked -p d-lmdb --test robustness -- \
+        --ignored --exact --nocapture $test
 }
 
-cargo test --locked -p d-lmdb --test cluster_crash --no-run
+# Without this, a renamed test would not run, and cargo would still report success.
+cargo test --locked -p d-lmdb --test robustness -- --ignored --list | grep -x "$test: test"
 trap '"$here/disk.sh" remove' EXIT
 trap 'exit 1' INT TERM
 "$here/disk.sh" create

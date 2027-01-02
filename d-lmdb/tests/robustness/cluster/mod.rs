@@ -5,6 +5,9 @@
 
 pub mod history;
 
+#[cfg(test)]
+mod cluster_test;
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -50,7 +53,7 @@ pub const DEFAULT_LOG_MB: usize = 1024;
 /// The name of the test function that calls `run_node`.
 pub const NODE_TEST: &str = "cluster_node_process";
 const NODE_CONFIG_ENV: &str = "D_LMDB_TEST_NODE_CONFIG";
-/// Where `power-loss-test/disk.sh` has mounted its virtual disk. Node data goes there if it is set.
+/// Where `power_loss/disk.sh` has mounted its virtual disk. Node data goes there if it is set.
 const DISK_ENV: &str = "D_LMDB_TEST_DISK";
 
 /// Start of the keys that `Cluster::write_burst` writes.
@@ -655,7 +658,10 @@ impl Drop for Cluster {
 }
 
 fn power_loss_disk(command: &str) {
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../power-loss-test/disk.sh");
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/robustness/power_loss/disk.sh"
+    );
     let status = Command::new(script).arg(command).status().expect("run disk.sh");
     assert!(status.success(), "disk.sh {command}: {status}");
 }

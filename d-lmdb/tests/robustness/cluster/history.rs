@@ -4,6 +4,10 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+#[cfg(test)]
+#[path = "history_test.rs"]
+mod history_test;
+
 /// All live keys of one node.
 pub type Dump = BTreeMap<String, String>;
 

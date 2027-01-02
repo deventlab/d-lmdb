@@ -454,7 +454,7 @@ fn test_open_without_config_file_keeps_data_after_reopen() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "test_open_without_config_file_keeps_data_after_reopen",
+                "key_value::test_open_without_config_file_keeps_data_after_reopen",
             ])
             .env(PORT, format!("127.0.0.1:{port}"))
             // The default of 50 ms is too short for a slow disk.
