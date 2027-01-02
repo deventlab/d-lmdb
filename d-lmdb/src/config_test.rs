@@ -47,17 +47,21 @@ fn test_config_save_options_not_set_are_the_same_with_and_without_a_file() {
     }
 }
 
-/// The section was called `[lmdb]` in v0.2.0. Ignoring it would start a node without its settings.
+/// The section was called `[lmdb]` in v0.2.0. The error must name the new section. With both
+/// sections, the old settings must not be ignored.
 #[test]
 fn test_config_old_section_name_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("d-lmdb.toml");
-    std::fs::write(&path, "[lmdb]\ndata_dir = \"data\"\n").unwrap();
-    let error = DLmdbConfig::from_file(&path).err().expect("rejected");
-    assert!(
-        error.to_string().contains("missing field `d-lmdb`"),
-        "{error}"
-    );
+    let path = dir.path().join("config.toml");
+    let old = "[lmdb]\ndata_dir = \"data\"\nmax_value_bytes = 64\n";
+    for new in ["", "[d-lmdb]\ndata_dir = \"data\"\n"] {
+        std::fs::write(&path, format!("{old}{new}")).unwrap();
+        let error = DLmdbConfig::from_file(&path).err().expect("rejected");
+        assert!(
+            error.to_string().contains("[lmdb] is now called [d-lmdb]"),
+            "{error}"
+        );
+    }
 }
 
 /// 0 would mean a disk flush for every write, or a thread that never rests.

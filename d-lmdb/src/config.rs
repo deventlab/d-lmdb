@@ -64,10 +64,14 @@ impl DLmdbConfig {
             .to_str()
             .ok_or_else(|| Error::Path("path is not valid UTF-8".into()))?;
 
-        let root: DLmdbFileRoot = Config::builder()
-            .add_source(File::with_name(path_str))
-            .build()?
-            .try_deserialize()?;
+        let file = Config::builder().add_source(File::with_name(path_str)).build()?;
+        // v0.2.0 used `[lmdb]`. In a file with both sections, its settings would be ignored.
+        if file.get_table("lmdb").is_ok() {
+            return Err(Error::ConfigError(ConfigError::Message(
+                "[lmdb] is now called [d-lmdb], move its settings there".into(),
+            )));
+        }
+        let root: DLmdbFileRoot = file.try_deserialize()?;
         let max_key_bytes = root.dlmdb.max_key_bytes;
         if !(1..=LMDB_MAX_KEY_BYTES).contains(&max_key_bytes) {
             return Err(Error::ConfigError(ConfigError::Message(format!(
