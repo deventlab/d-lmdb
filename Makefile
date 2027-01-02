@@ -15,7 +15,7 @@
 .PHONY: help check-env install-tools install \
         fmt fmt-check clippy clippy-fix check quick-check \
         build build-release test docs docs-check docs-clean \
-        audit deny clean clean-deps pre-release fix all
+        audit deny clean clean-deps pre-release fix all power-loss-test
 
 CARGO ?= cargo
 RUST_LOG_LEVEL ?= d_lmdb=debug
@@ -158,6 +158,12 @@ test: check install-tools docker-cve-check
 	@echo "$(BLUE)Verifying examples compile...$(NC)"
 	@$(CARGO) check --examples --all-features
 	@echo "$(GREEN)✓ All tests passed$(NC)"
+
+## Cut the power of three nodes while clients write (needs Docker)
+power-loss-test:
+	@docker build -q -t d-lmdb-power-loss power-loss-test
+	@docker run --rm --init --privileged -w /src -v "$(CURDIR)":/src:ro -v d-lmdb-power-loss:/cache \
+		-e NO_SYNC -e D_LMDB_CRASH_ROUNDS d-lmdb-power-loss power-loss-test/run.sh
 
 # ============================================================================
 # DOCUMENTATION
