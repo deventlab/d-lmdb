@@ -116,17 +116,21 @@ async fn execute(
         ["put", key, value] => db.put(key, value).await.map(|()| "ok".to_string()),
         ["cas", key, "-", new] => db.put_if_absent(key, new).await.map(|done| done.to_string()),
         ["cas", key, expected, new] => {
-            db.compare_and_swap(key, Some(expected), new).await.map(|done| done.to_string())
+            let (expected, new) = (expected.as_bytes(), new.as_bytes());
+            db.compare_and_swap(key, Some(expected), Some(new))
+                .await
+                .map(|done| done.to_string())
         }
+        ["cas-delete", key, expected] => db
+            .compare_and_swap(key, Some(expected.as_bytes()), None)
+            .await
+            .map(|done| done.to_string()),
         ["read", key] => db.get_linearizable(key).await.map(|value| match value {
             Some(value) => format!("value {}", String::from_utf8_lossy(&value)),
             None => "none".to_string(),
         }),
-        // The scan matches nothing; it is a cheap way to read the applied position.
-        ["status"] => db
-            .scan_prefix("no-such-key", None, Some(1))
-            .map(|scan| format!("status {} {}", db.is_leader(), scan.revision)),
-        ["dump"] => db.scan_all(None).map(|scan| dump_line(scan.revision, &scan.entries)),
+        ["status"] => position(db).map(|applied| format!("status {} {applied}", db.is_leader())),
+        ["dump"] => db.scan_all(None).map(|scan| dump(db, scan.revision, &scan.entries)),
         ["read-as-new-leader", old, me] => {
             read_as_new_leader(db, old.parse().unwrap(), me.parse().unwrap()).await
         }
@@ -139,6 +143,25 @@ async fn execute(
         }) => "not-leader".to_string(),
         error => format!("error {error:?}").replace('\n', " "),
     })
+}
+
+/// A scan leaves out values that it cannot read, so compare it with the number of stored keys.
+fn dump(
+    db: &DLmdb,
+    revision: u64,
+    entries: &[(Bytes, Bytes)],
+) -> String {
+    let stored = db.len();
+    let unchanged = position(db).is_ok_and(|now| now == revision);
+    if unchanged && stored != entries.len() {
+        return format!("error {stored} keys, but {} readable", entries.len());
+    }
+    dump_line(revision, entries)
+}
+
+/// The scan matches nothing; it is a cheap way to read the applied position.
+fn position(db: &DLmdb) -> d_lmdb::Result<u64> {
+    Ok(db.scan_prefix("no-such-key", None, Some(1))?.revision)
 }
 
 fn dump_line(
@@ -539,6 +562,16 @@ impl Cluster {
             let writers: Vec<_> = (0..8).map(|w| scope.spawn(move || write(w))).collect();
             writers.into_iter().flat_map(|writer| writer.join().unwrap()).collect()
         })
+    }
+
+    /// Deletes `key` if it still has the value `expected`.
+    pub fn delete_if_unchanged(
+        &self,
+        node: usize,
+        key: &str,
+        expected: &str,
+    ) -> Outcome {
+        outcome(self.request(node, &format!("cas-delete {key} {expected}")))
     }
 
     /// What the node that leads after `old` was killed reads first. See `read_as_new_leader`.

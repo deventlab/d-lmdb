@@ -58,7 +58,8 @@ db.put(b"key", b"value").await?;
 db.put_with_ttl(b"session:1", b"token", 3600).await?;      // expires after ttl_secs
 db.delete(b"key").await?;
 db.put_if_absent(b"lock", b"owner").await?;                 // returns bool
-db.compare_and_swap(b"k", Some(b"old"), b"new").await?;     // returns bool
+db.compare_and_swap(b"k", Some(b"old"), Some(b"new")).await?;   // returns bool
+db.compare_and_swap(b"lock", Some(b"owner"), None).await?;      // delete only if unchanged
 db.batch(vec![
     BatchOp::Insert { key: b"a".to_vec(), value: b"1".to_vec() },
     BatchOp::Delete { key: b"b".to_vec() },
@@ -94,7 +95,7 @@ d-lmdb exposes the tradeoff explicitly:
 TTL uses the system clock. Keep the clocks of all nodes in sync, for example with NTP.
 If a clock is wrong, keys can expire too early or too late. Keys without a TTL are not affected.
 
-Reads do not return expired keys. Later writes that store a value remove them from disk; a `delete` does not.
+Reads do not return expired keys. Later writes remove them from disk; a `delete`, or a batch of only deletes, does not.
 
 ## Watch
 

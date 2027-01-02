@@ -170,6 +170,23 @@ fn test_write_time_is_split_from_the_value_to_store() {
     );
 }
 
+/// Anything else must stay a value. A delete mark always has a write time.
+#[test]
+fn test_is_delete_only_for_the_delete_mark() {
+    assert!(Value::is_delete(&Value::encode_delete(1_000)));
+    for logged in [
+        vec![],
+        vec![0x03],
+        Value::encode_raw(&[0x03]),
+        Value::add_write_time(&[], 1_000),
+        Value::add_write_time(&Value::encode_raw(b""), 1_000),
+        Value::add_write_time(&Value::encode_raw(&[0x03]), 1_000),
+        Value::add_write_time(&[0x03, 0x03], 1_000),
+    ] {
+        assert!(!Value::is_delete(&logged), "{logged:?}");
+    }
+}
+
 /// Entries of older versions are still in the Raft log after an upgrade.
 #[test]
 fn test_split_write_time_without_time_returns_the_value_unchanged() {

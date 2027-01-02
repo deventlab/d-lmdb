@@ -71,7 +71,7 @@ impl Watcher {
     /// | Event | Meaning |
     /// |---|---|
     /// | `Put` | `key` was written; `value` is what was written |
-    /// | `Delete` | `key` was deleted; `value` is empty |
+    /// | `Delete` | `key` was deleted, or did not exist; `value` is empty |
     /// | `Canceled` | You received too slowly and missed changes; this is the last event |
     /// | `Progress` | Sent regularly to show that the watch is alive; ignore it |
     ///
@@ -100,7 +100,13 @@ impl fmt::Debug for Watcher {
 }
 
 /// Removes the headers from the value. Only `Put` carries a value.
+///
+/// d-engine reports every successful compare-and-swap as a `Put`, also one that deleted the key.
 fn decode_event(mut event: WatchEvent) -> Result<WatchEvent> {
+    if event.event_type == WatchEventType::Put && Value::is_delete(&event.value) {
+        event.event_type = WatchEventType::Delete;
+        event.value.clear();
+    }
     if event.event_type == WatchEventType::Put {
         let payload = match Value::decode(Value::split_write_time(&event.value).1) {
             Ok(Value::Raw(payload) | Value::Ttl { payload, .. }) => event.value.slice_ref(payload),
