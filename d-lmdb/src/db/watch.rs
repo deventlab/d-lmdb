@@ -83,7 +83,12 @@ impl Watcher {
     ///
     /// The stored value is damaged. You can call `recv` again to get the next event.
     pub async fn recv(&mut self) -> Result<Option<WatchEvent>> {
-        self.handle.receiver_mut().recv().await.map(decode_event).transpose()
+        while let Some(event) = self.handle.receiver_mut().recv().await {
+            if let Some(event) = decode_event(event)? {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -101,8 +106,12 @@ impl fmt::Debug for Watcher {
 
 /// Removes the headers from the value. Only `Put` carries a value.
 ///
-/// d-engine reports every successful compare-and-swap as a `Put`, also one that deleted the key.
-fn decode_event(mut event: WatchEvent) -> Result<WatchEvent> {
+/// d-engine reports every successful compare-and-swap as a `Put`, also one that deleted the key or
+/// changed nothing. Returns `None` if nothing changed.
+fn decode_event(mut event: WatchEvent) -> Result<Option<WatchEvent>> {
+    if event.event_type == WatchEventType::Put && Value::is_no_change(&event.value) {
+        return Ok(None);
+    }
     if event.event_type == WatchEventType::Put && Value::is_delete(&event.value) {
         event.event_type = WatchEventType::Delete;
         event.value.clear();
@@ -114,5 +123,5 @@ fn decode_event(mut event: WatchEvent) -> Result<WatchEvent> {
         };
         event.value = payload;
     }
-    Ok(event)
+    Ok(Some(event))
 }

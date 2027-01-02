@@ -170,20 +170,30 @@ fn test_write_time_is_split_from_the_value_to_store() {
     );
 }
 
-/// Anything else must stay a value. A delete mark always has a write time.
+/// Anything else must stay a value. A mark always has a write time.
 #[test]
-fn test_is_delete_only_for_the_delete_mark() {
-    assert!(Value::is_delete(&Value::encode_delete(1_000)));
-    for logged in [
+fn test_is_delete_and_is_no_change_only_for_their_marks() {
+    let delete = Value::encode_delete(1_000);
+    let no_change = Value::encode_no_change(1_000);
+    assert!(Value::is_delete(&delete) && !Value::is_no_change(&delete));
+    assert!(Value::is_no_change(&no_change) && !Value::is_delete(&no_change));
+
+    let empty = [
         vec![],
-        vec![0x03],
-        Value::encode_raw(&[0x03]),
         Value::add_write_time(&[], 1_000),
-        Value::add_write_time(&Value::encode_raw(b""), 1_000),
-        Value::add_write_time(&Value::encode_raw(&[0x03]), 1_000),
-        Value::add_write_time(&[0x03, 0x03], 1_000),
-    ] {
+        Value::encode_raw(b""),
+    ];
+    let with_tag = [0x03, 0x04].into_iter().flat_map(|tag| {
+        [
+            vec![tag],
+            Value::encode_raw(&[tag]),
+            Value::add_write_time(&Value::encode_raw(&[tag]), 1_000),
+            Value::add_write_time(&[tag, tag], 1_000),
+        ]
+    });
+    for logged in empty.into_iter().chain(with_tag) {
         assert!(!Value::is_delete(&logged), "{logged:?}");
+        assert!(!Value::is_no_change(&logged), "{logged:?}");
     }
 }
 

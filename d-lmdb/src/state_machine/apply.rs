@@ -180,6 +180,7 @@ fn changes(command: &Command) -> Vec<Change> {
         Command::CompareAndSwap { key, value, .. } if Value::is_delete(value) => {
             vec![(key.clone(), None)]
         }
+        Command::CompareAndSwap { value, .. } if Value::is_no_change(value) => Vec::new(),
         Command::Insert { key, value } | Command::CompareAndSwap { key, value, .. } => {
             vec![put(key, value)]
         }
