@@ -25,7 +25,7 @@ fn test_decode_event_put_strips_all_headers() {
     let expired = Value::encode_ttl(b"v", Some(1));
     let logged = Value::add_write_time(&raw, 1);
     for stored in [raw, expired, logged] {
-        let decoded = decode_event(event(WatchEventType::Put, stored)).unwrap();
+        let decoded = decode_event(event(WatchEventType::Put, stored)).unwrap().unwrap();
         assert_eq!(decoded.value, "v");
         assert_eq!((decoded.key, decoded.revision), (Bytes::from("k"), 7));
     }
@@ -35,10 +35,16 @@ fn test_decode_event_put_strips_all_headers() {
 #[test]
 fn test_decode_event_swap_that_deletes_becomes_delete() {
     let logged = Value::encode_delete(1);
-    let decoded = decode_event(event(WatchEventType::Put, logged)).unwrap();
+    let decoded = decode_event(event(WatchEventType::Put, logged)).unwrap().unwrap();
     assert_eq!(decoded.event_type, WatchEventType::Delete);
     assert!(decoded.value.is_empty());
     assert_eq!((decoded.key, decoded.revision), (Bytes::from("k"), 7));
+}
+
+#[test]
+fn test_decode_event_swap_that_changes_nothing_is_dropped() {
+    let logged = Value::encode_no_change(1);
+    assert!(decode_event(event(WatchEventType::Put, logged)).unwrap().is_none());
 }
 
 /// These carry no value, so there is no header; decoding them would fail.
@@ -49,7 +55,7 @@ fn test_decode_event_without_value_passes_through() {
         WatchEventType::Canceled,
         WatchEventType::Progress,
     ] {
-        let decoded = decode_event(event(event_type.clone(), Bytes::new())).unwrap();
+        let decoded = decode_event(event(event_type.clone(), Bytes::new())).unwrap().unwrap();
         assert_eq!(decoded.event_type, event_type);
         assert!(decoded.value.is_empty());
     }

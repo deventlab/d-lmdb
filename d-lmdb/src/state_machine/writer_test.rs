@@ -249,6 +249,7 @@ async fn test_swap_that_deletes_between_other_writes_gives_the_result_of_log_ord
         )
     };
     let delete = || Value::encode_delete(1);
+    let no_change = || Value::encode_no_change(1);
     let results = sm
         .apply_chunk(&[
             swap(1, None, write("A")),
@@ -256,9 +257,9 @@ async fn test_swap_that_deletes_between_other_writes_gives_the_result_of_log_ord
             swap(3, Some("A"), delete()),
             swap(4, Some("B"), delete()),
             swap(5, Some("B"), delete()),
-            swap(6, None, delete()),
+            swap(6, None, no_change()),
             swap(7, None, write("C")),
-            swap(8, None, delete()),
+            swap(8, None, no_change()),
             swap(9, Some("C"), delete()),
         ])
         .await
@@ -324,8 +325,9 @@ fn random_entries(
             3..=7 => Command::CompareAndSwap {
                 key: key(rng),
                 expected: (rng.below(2) == 0).then(|| stored(rng).into()),
-                value: match rng.below(4) {
+                value: match rng.below(5) {
                     0 => Value::encode_delete(written_at).into(),
+                    1 => Value::encode_no_change(written_at).into(),
                     _ => value(rng),
                 },
             },

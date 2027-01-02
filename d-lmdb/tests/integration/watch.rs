@@ -125,14 +125,27 @@ async fn test_watch_swap_to_none_delivers_delete_only_when_applied() {
     db.put("k", "1").await.unwrap();
     assert!(!db.compare_and_swap("k", Some(b"wrong"), None).await.unwrap());
     assert!(db.compare_and_swap("k", Some(b"1"), None).await.unwrap());
-    // The key does not exist now. Like `delete`, this is an event too.
-    assert!(db.compare_and_swap("k", None, None).await.unwrap());
     db.put("k", "2").await.unwrap();
 
     assert_eq!(next(&mut watcher).await, change(Put, "k", "1"));
     assert_eq!(next(&mut watcher).await, change(Delete, "k", ""));
-    assert_eq!(next(&mut watcher).await, change(Delete, "k", ""));
     assert_eq!(next(&mut watcher).await, change(Put, "k", "2"));
+    db.close().await.unwrap();
+}
+
+/// The swap succeeds, but no key was deleted.
+#[tokio::test]
+async fn test_watch_swap_from_none_to_none_delivers_no_event() {
+    let (_dir, db) = open_node("").await;
+    let mut watcher = db.watch_prefix("/k/").unwrap();
+
+    assert!(db.compare_and_swap("/k/missing", None, None).await.unwrap());
+    db.put_with_ttl("/k/expired", "1", 0).await.unwrap();
+    assert!(db.compare_and_swap("/k/expired", None, None).await.unwrap());
+    db.put("/k/last", "2").await.unwrap();
+
+    assert_eq!(next(&mut watcher).await, change(Put, "/k/expired", "1"));
+    assert_eq!(next(&mut watcher).await, change(Put, "/k/last", "2"));
     db.close().await.unwrap();
 }
 

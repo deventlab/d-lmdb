@@ -372,7 +372,8 @@ impl DLmdb {
     }
 
     /// Changes `key` only if it still has the `expected` value. Returns `true` if it had, and
-    /// `false` if nothing was changed. The comparison and the change are one atomic step.
+    /// `false` if it had not; then nothing was changed. The comparison and the change are one atomic
+    /// step.
     ///
     /// `None` means that the key does not exist:
     ///
@@ -382,9 +383,6 @@ impl DLmdb {
     /// | `Some` | `Some` | change the value if it is still the same |
     /// | `Some` | `None` | delete the key if its value is still the same |
     /// | `None` | `None` | change nothing, only tell whether the key does not exist |
-    ///
-    /// As with [`delete`](Self::delete), a watcher gets a `Delete` event also when a swap to `None`
-    /// returned `true` for a key that did not exist.
     ///
     /// A key that had expired when you called this does not exist. The new value has no expiry, also
     /// when the old one had one.
@@ -413,7 +411,11 @@ impl DLmdb {
             None => {
                 // The same limit as in `delete`.
                 validate_key(key.as_ref(), LMDB_MAX_KEY_BYTES)?;
-                Value::encode_delete(unix_now_secs())
+                match expected {
+                    Some(_) => Value::encode_delete(unix_now_secs()),
+                    // It succeeds only if there is no key to delete.
+                    None => Value::encode_no_change(unix_now_secs()),
+                }
             }
         };
         let enc_expected = expected.map(Value::encode_raw);
