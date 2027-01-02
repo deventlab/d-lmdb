@@ -129,7 +129,7 @@ See the documentation of `watch_leader` for a complete example.
 
 ## Architecture
 
-d-engine runs **embedded** — no separate server process. Reads bypass consensus entirely and use the local data: LMDB, plus the newest writes that are still in memory.
+d-engine runs **embedded** — no separate server process. Reads bypass consensus entirely and use the local data: LMDB, plus committed writes that are still in memory.
 
 ```txt
 Your Process
@@ -160,7 +160,7 @@ data_dir/
 
 ## Save settings
 
-Applied writes stay in memory for a short time before they are saved to LMDB. No acknowledged write is lost in a crash: the Raft log already has it. You can change this in `[dlmdb]`:
+Applied writes stay in memory for a short time before they are saved to LMDB. No acknowledged write is lost in a crash: the Raft log already has it. You can change this in `[d-lmdb]`:
 
 | Option                | Default | Meaning                                                                                                                                                                                                                   |
 | --------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -171,6 +171,6 @@ Applied writes stay in memory for a short time before they are saved to LMDB. No
 
 - If no leader is elected yet, writes block until `wait_ready()` completes or timeout.
 - If the leader is unreachable, `put()`/`delete()` return an error — the caller must retry.
-- If the Raft log is full, the node stops and writes return an error. Raise `raft_log_size_mb` in `[dlmdb]` (default 1024) and restart the process; acknowledged writes are kept.
-- A key must be 1 to 511 bytes, and a value at most 1 MiB by default. Other writes return an error and change nothing. You can lower the key limit with `max_key_bytes`, or change the value limit with `max_value_bytes`, in `[dlmdb]`.
+- If the Raft log is full, the node stops and writes return an error. Raise `raft_log_size_mb` in `[d-lmdb]` (default 1024) and restart the process; acknowledged writes are kept.
+- A key must be 1 to 511 bytes, and a value at most 1 MiB by default. Other writes return an error and change nothing. You can lower the key limit with `max_key_bytes`, or change the value limit with `max_value_bytes`, in `[d-lmdb]`.
 - Reads never fail due to leader unavailability (they bypass Raft entirely).

@@ -4,7 +4,7 @@
 
 v0.2.0 and v0.3.0 nodes cannot run in the same cluster: v0.2.0 does not understand the new writes in the Raft log.
 
-1. In the config file, rename the section `[lmdb]` to `[dlmdb]`.
+1. In the config file, rename the section `[lmdb]` to `[d-lmdb]`.
 2. If `max_key_bytes` is set, it must be 1 to 511. Change it or remove it.
 3. If you store many keys with a TTL, make sure `map_size_gb` leaves free space. The first start adds a list of these keys, and fails if it does not fit.
 4. Stop all nodes.

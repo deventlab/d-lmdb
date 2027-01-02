@@ -8,7 +8,7 @@ const MIB: usize = 1024 * 1024;
 fn load(options: &str) -> crate::Result<DLmdbConfig> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("d-lmdb.toml");
-    std::fs::write(&path, format!("[dlmdb]\ndata_dir = \"data\"\n{options}\n")).unwrap();
+    std::fs::write(&path, format!("[d-lmdb]\ndata_dir = \"data\"\n{options}\n")).unwrap();
     DLmdbConfig::from_file(&path)
 }
 
@@ -54,7 +54,10 @@ fn test_config_old_section_name_is_rejected() {
     let path = dir.path().join("d-lmdb.toml");
     std::fs::write(&path, "[lmdb]\ndata_dir = \"data\"\n").unwrap();
     let error = DLmdbConfig::from_file(&path).err().expect("rejected");
-    assert!(error.to_string().contains("dlmdb"), "{error}");
+    assert!(
+        error.to_string().contains("missing field `d-lmdb`"),
+        "{error}"
+    );
 }
 
 /// 0 would mean a disk flush for every write, or a thread that never rests.

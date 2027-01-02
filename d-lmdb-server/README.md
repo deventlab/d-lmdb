@@ -109,7 +109,7 @@ db_root_dir = "/data/raft"
 log_dir = "/data/logs"
 # initial_cluster = [...]   # required for multi-node; see compose/node1/config.toml
 
-[dlmdb]
+[d-lmdb]
 data_dir = "/data/lmdb"
 map_size_gb = 10
 raft_log_size_mb = 1024
