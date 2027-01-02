@@ -9,7 +9,7 @@ All notable changes to this project will be documented in this file.
 ### Upgrading from v0.2.0
 
 - **No rolling upgrade.** Stop all nodes, upgrade them, then start them again. See [MIGRATION_GUIDE.md](./MIGRATION_GUIDE.md#upgrading-to-v030).
-- **Rename `[lmdb]` to `[dlmdb]` in the config file.** The node does not start with the old name.
+- **Rename `[lmdb]` to `[d-lmdb]` in the config file.** The node does not start with the old name.
 - **Check `max_key_bytes`.** A value of 0 or over 511 now stops the node at startup.
 
 ### Fixed
@@ -27,12 +27,12 @@ All notable changes to this project will be documented in this file.
 
 - **Watch a key or a prefix** (#27): `watch` and `watch_prefix`.
 - **Know when the leader changes** (#29): `watch_leader`.
-- **Raft log size** (#25): `raft_log_size_mb` in `[dlmdb]`, default 1024.
-- **Save settings** (#38): `save_interval_ms`, default 100, and `max_write_buffer_mb`, default 32, in `[dlmdb]`.
+- **Raft log size** (#25): `raft_log_size_mb` in `[d-lmdb]`, default 1024.
+- **Save settings** (#38): `save_interval_ms`, default 100, and `max_write_buffer_mb`, default 32, in `[d-lmdb]`.
 
 ### Breaking changes
 
-- The config section `[lmdb]` is now `[dlmdb]` (#38).
+- The config section `[lmdb]` is now `[d-lmdb]` (#38).
 - `max_key_bytes` must be 1 to 511 (#30).
 - An empty key returns the new error `Error::EmptyKey` (#30).
 - Reads no longer remove expired keys, so `len()` counts them until a later write that stores a value removes them (#16).

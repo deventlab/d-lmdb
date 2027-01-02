@@ -33,7 +33,7 @@ fn test_healthcheck_succeeds_only_while_the_server_runs() {
     let address = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let config = dir.path().join("config.toml");
     let text = format!(
-        "[cluster]\nnode_id = 1\nlisten_address = \"{}\"\n\n[dlmdb]\ndata_dir = {:?}\n\n[http]\nlisten_address = \"{}\"\n",
+        "[cluster]\nnode_id = 1\nlisten_address = \"{}\"\n\n[d-lmdb]\ndata_dir = {:?}\n\n[http]\nlisten_address = \"{}\"\n",
         address(),
         dir.path().join("data"),
         address()

@@ -105,6 +105,7 @@ struct DLmdbFileSection {
 
 #[derive(Deserialize)]
 struct DLmdbFileRoot {
+    #[serde(rename = "d-lmdb")]
     dlmdb: DLmdbFileSection,
 }
 

@@ -157,7 +157,7 @@ async fn test_invalid_key_in_raft_log_does_not_stop_node() {
     std::fs::write(
         &config,
         format!(
-            "[cluster]\nnode_id = 1\nlisten_address = \"127.0.0.1:{port}\"\n\n[dlmdb]\ndata_dir = {:?}\n\n[raft]\ngeneral_raft_timeout_duration_in_ms = 1000\n",
+            "[cluster]\nnode_id = 1\nlisten_address = \"127.0.0.1:{port}\"\n\n[d-lmdb]\ndata_dir = {:?}\n\n[raft]\ngeneral_raft_timeout_duration_in_ms = 1000\n",
             dir.path().join("data")
         ),
     )

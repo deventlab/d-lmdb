@@ -28,7 +28,7 @@ fn write_config(
     let path = dir.path().join("config.toml");
     let data = dir.path().join("data");
     let text = format!(
-        "[cluster]\nnode_id = 1\nlisten_address = \"{}\"\n{peers}\n\n[dlmdb]\ndata_dir = {data:?}\nmax_value_bytes = 2000\n\n[http]\nlisten_address = \"{http}\"\n\n[raft]\ngeneral_raft_timeout_duration_in_ms = 1000\n",
+        "[cluster]\nnode_id = 1\nlisten_address = \"{}\"\n{peers}\n\n[d-lmdb]\ndata_dir = {data:?}\nmax_value_bytes = 2000\n\n[http]\nlisten_address = \"{http}\"\n\n[raft]\ngeneral_raft_timeout_duration_in_ms = 1000\n",
         free_address()
     );
     std::fs::write(&path, text).unwrap();
@@ -118,8 +118,8 @@ async fn test_serve_without_a_leader_is_not_primary() {
         peer(2, free_address().to_string()),
         peer(3, free_address().to_string()),
     ];
-    let cluster = format!("initial_cluster = [{}]\n\n[dlmdb]", peers.join(", "));
-    std::fs::write(&config, text.replace("[dlmdb]", &cluster)).unwrap();
+    let cluster = format!("initial_cluster = [{}]\n\n[d-lmdb]", peers.join(", "));
+    std::fs::write(&config, text.replace("[d-lmdb]", &cluster)).unwrap();
 
     let addr = start(&config, false).await;
     assert_eq!(request(addr, "GET", "/primary", String::new()).await.0, 503);
