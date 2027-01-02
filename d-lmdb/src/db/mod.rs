@@ -171,7 +171,7 @@ impl DLmdb {
 
     /// Number of stored keys. Eventual read — may lag behind the leader.
     ///
-    /// Expired keys count until a later write that stores a value removes them from disk. This
+    /// Expired keys count until a later write, but not a `delete`, removes them from disk. This
     /// happens when that write is saved, by default about 100 ms later.
     pub fn len(&self) -> usize {
         self.reader.len()
@@ -295,7 +295,7 @@ impl DLmdb {
     }
 
     /// Write `key`/`value` with an expiry. Reads stop returning the key after `ttl_secs`; a later
-    /// write that stores a value removes it from disk. Needs synced clocks on all nodes.
+    /// write, but not a `delete`, removes it from disk. Needs synced clocks on all nodes.
     pub async fn put_with_ttl(
         &self,
         key: impl AsRef<[u8]>,
@@ -370,21 +370,49 @@ impl DLmdb {
             .await?)
     }
 
-    /// Atomic compare-and-swap. Returns `true` if the swap was applied.
+    /// Changes `key` only if it still has the `expected` value. Returns `true` if it had, and
+    /// `false` if nothing was changed. The comparison and the change are one atomic step.
+    ///
+    /// `None` means that the key does not exist:
+    ///
+    /// | `expected` | `new_value` | Meaning |
+    /// |---|---|---|
+    /// | `None` | `Some` | create the key if it does not exist |
+    /// | `Some` | `Some` | change the value if it is still the same |
+    /// | `Some` | `None` | delete the key if its value is still the same |
+    /// | `None` | `None` | change nothing, only tell whether the key does not exist |
     ///
     /// A key that had expired when you called this does not exist. The new value has no expiry, also
     /// when the old one had one.
+    ///
+    /// ```rust,no_run
+    /// # async fn example(db: d_lmdb::DLmdb) -> d_lmdb::Result<()> {
+    /// // Release a lock, but only if it is still ours.
+    /// if !db.compare_and_swap("lock", Some(b"node-1"), None).await? {
+    ///     println!("the lock was not ours any more");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn compare_and_swap(
         &self,
         key: impl AsRef<[u8]> + Send,
-        expected: Option<impl AsRef<[u8]> + Send>,
-        new_value: impl AsRef<[u8]> + Send,
+        expected: Option<&[u8]>,
+        new_value: Option<&[u8]>,
     ) -> Result<bool> {
-        validate_key(key.as_ref(), self.max_key_bytes)?;
-        validate_value(new_value.as_ref(), self.max_value_bytes)?;
-
-        let enc_expected = expected.map(|e| Value::encode_raw(e.as_ref()));
-        let enc_new = encode_raw_now(new_value.as_ref());
+        let enc_new = match new_value {
+            Some(value) => {
+                validate_key(key.as_ref(), self.max_key_bytes)?;
+                validate_value(value, self.max_value_bytes)?;
+                encode_raw_now(value)
+            }
+            None => {
+                // The same limit as in `delete`.
+                validate_key(key.as_ref(), LMDB_MAX_KEY_BYTES)?;
+                Value::encode_delete(unix_now_secs())
+            }
+        };
+        let enc_expected = expected.map(Value::encode_raw);
         Ok(self
             .inner
             .client()

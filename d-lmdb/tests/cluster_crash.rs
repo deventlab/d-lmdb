@@ -141,6 +141,63 @@ fn test_acked_writes_node_returns_after_log_purge_survive() {
     run.verify();
 }
 
+/// The node is down while keys are deleted that it still has. It learns of the first deletes from a
+/// snapshot, of the later ones from the log.
+#[test]
+fn test_swaps_that_delete_while_a_node_is_down_all_nodes_end_equal() {
+    let cluster = Cluster::start();
+    let leader = cluster.leader();
+    let follower = (leader + 1) % NODES;
+    let write_keys = |name: &str| {
+        let mut ops = cluster.write_burst(leader, name);
+        ops.retain(|op| op.outcome == Outcome::Acked);
+        ops
+    };
+    // Deletes every second key. A wrong value must not delete the others.
+    let delete_half = |ops: &[Op]| {
+        for pair in ops.chunks_exact(2) {
+            let (gone, kept) = (&pair[0], &pair[1]);
+            let delete = |op: &Op, value| cluster.delete_if_unchanged(leader, &op.key, value);
+            assert_eq!(delete(gone, &gone.value), Outcome::Acked);
+            assert_eq!(delete(kept, "other"), Outcome::Refused);
+        }
+    };
+    let many = write_keys("many");
+    let few = write_keys("few");
+    let few = &few[..4];
+    cluster.wait_caught_up(follower);
+
+    let installed = cluster.snapshots_installed(follower);
+    cluster.kill(follower);
+    delete_half(&many);
+    cluster.restart(follower);
+    cluster.wait_caught_up(follower);
+    assert!(
+        cluster.snapshots_installed(follower) > installed,
+        "the node caught up without a snapshot"
+    );
+
+    let installed = cluster.snapshots_installed(follower);
+    cluster.kill(follower);
+    delete_half(few);
+    cluster.restart(follower);
+    cluster.wait_caught_up(follower);
+    assert_eq!(
+        cluster.snapshots_installed(follower),
+        installed,
+        "the node caught up from a snapshot, not from the log"
+    );
+
+    for (node, dump) in cluster.converged_dumps().iter().enumerate() {
+        for ops in [&many[..], few] {
+            for pair in ops.chunks_exact(2) {
+                assert_eq!(dump.get(&pair[0].key), None, "node {node}");
+                assert_eq!(dump.get(&pair[1].key), Some(&pair[1].value), "node {node}");
+            }
+        }
+    }
+}
+
 /// Four writers swap values of the same few records.
 #[test]
 fn test_acked_swaps_random_node_killed_survive_and_never_replace_a_value_twice() {

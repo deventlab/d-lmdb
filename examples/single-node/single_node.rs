@@ -78,7 +78,7 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|| "1".to_string());
 
         if db
-            .compare_and_swap(b"counter:views", current.as_deref(), next.as_bytes())
+            .compare_and_swap(b"counter:views", current.as_deref(), Some(next.as_bytes()))
             .await?
         {
             println!("counter:views incremented to {next}");

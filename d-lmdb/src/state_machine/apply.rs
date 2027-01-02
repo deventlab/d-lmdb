@@ -156,7 +156,7 @@ fn has_valid_keys(command: &Command) -> bool {
     }
 }
 
-/// When the leader received this write. Deletes carry no time.
+/// When the client made this write. A plain delete carries no time.
 fn write_time(command: &Command) -> Option<u64> {
     match command {
         Command::Insert { value, .. } | Command::CompareAndSwap { value, .. } => {
@@ -177,6 +177,9 @@ fn changes(command: &Command) -> Vec<Change> {
         (key.clone(), Some(stored))
     };
     match command {
+        Command::CompareAndSwap { key, value, .. } if Value::is_delete(value) => {
+            vec![(key.clone(), None)]
+        }
         Command::Insert { key, value } | Command::CompareAndSwap { key, value, .. } => {
             vec![put(key, value)]
         }

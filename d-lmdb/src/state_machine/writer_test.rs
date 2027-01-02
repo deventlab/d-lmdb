@@ -230,6 +230,51 @@ async fn test_compare_and_swap_sees_unsaved_writes() {
     assert_eq!(sm.get(b"lock").unwrap().unwrap(), "D");
 }
 
+/// All in one chunk, so no step is saved before the next one.
+#[tokio::test]
+async fn test_swap_that_deletes_between_other_writes_gives_the_result_of_log_order() {
+    let dir = TempDir::new().unwrap();
+    let sm = open(dir.path()).await;
+    let blocked = sm.writer.saving.lock().unwrap();
+    let raw = |value: &str| Value::encode_raw(value.as_bytes());
+    let write = |value: &str| Value::add_write_time(&raw(value), 1);
+    let swap = |index, expected: Option<&str>, value: Vec<u8>| {
+        entry(
+            index,
+            Command::CompareAndSwap {
+                key: "lock".into(),
+                expected: expected.map(|e| raw(e).into()),
+                value: value.into(),
+            },
+        )
+    };
+    let delete = || Value::encode_delete(1);
+    let results = sm
+        .apply_chunk(&[
+            swap(1, None, write("A")),
+            swap(2, Some("A"), write("B")),
+            swap(3, Some("A"), delete()),
+            swap(4, Some("B"), delete()),
+            swap(5, Some("B"), delete()),
+            swap(6, None, delete()),
+            swap(7, None, write("C")),
+            swap(8, None, delete()),
+            swap(9, Some("C"), delete()),
+        ])
+        .await
+        .unwrap();
+
+    let succeeded: Vec<bool> = results.iter().map(|r| r.succeeded).collect();
+    assert_eq!(
+        succeeded,
+        [true, true, false, true, false, true, true, false, true]
+    );
+    assert_eq!(sm.get(b"lock").unwrap(), None);
+    drop(blocked);
+    sm.writer.save().unwrap();
+    assert_eq!(dump(&sm), []);
+}
+
 /// Small random numbers, the same on every run.
 struct Rng(u64);
 
@@ -245,8 +290,8 @@ impl Rng {
     }
 }
 
-/// Random writes on a few keys, many with a TTL. The write time sometimes goes back, as after a
-/// leader change, and is sometimes missing, as in a log from v0.2.0.
+/// Random writes and deletes on a few keys, many with a TTL. The write time sometimes goes back, as
+/// after a leader change, and is sometimes missing, as in a log from v0.2.0.
 fn random_entries(
     rng: &mut Rng,
     count: u64,
@@ -279,7 +324,10 @@ fn random_entries(
             3..=7 => Command::CompareAndSwap {
                 key: key(rng),
                 expected: (rng.below(2) == 0).then(|| stored(rng).into()),
-                value: value(rng),
+                value: match rng.below(4) {
+                    0 => Value::encode_delete(written_at).into(),
+                    _ => value(rng),
+                },
             },
             8 => Command::Delete { key: key(rng) },
             _ => Command::Batch {

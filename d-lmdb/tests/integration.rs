@@ -61,7 +61,7 @@ async fn compare_and_swap_succeeds_on_match() {
 
     db.put(b"k", b"v1").await.unwrap();
 
-    let swapped = db.compare_and_swap(b"k", Some(b"v1"), b"v2").await.unwrap();
+    let swapped = db.compare_and_swap(b"k", Some(b"v1"), Some(b"v2")).await.unwrap();
     assert!(swapped);
 
     let val = db.get(b"k").unwrap();
@@ -77,12 +77,63 @@ async fn compare_and_swap_fails_on_mismatch() {
 
     db.put(b"k", b"v1").await.unwrap();
 
-    let swapped = db.compare_and_swap(b"k", Some(b"wrong"), b"v2").await.unwrap();
+    let swapped = db.compare_and_swap(b"k", Some(b"wrong"), Some(b"v2")).await.unwrap();
     assert!(!swapped);
 
     let val = db.get(b"k").unwrap();
     assert_eq!(val.as_deref(), Some(b"v1".as_ref())); // unchanged
 
+    db.close().await.unwrap();
+}
+
+/// Somebody else wrote a new value between our read and our delete.
+#[tokio::test]
+async fn compare_and_swap_to_none_keeps_a_newer_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_single_node(dir.path()).await.unwrap();
+    db.put(b"lock", b"node-1").await.unwrap();
+    let read = db.get(b"lock").unwrap();
+    db.put(b"lock", b"node-2").await.unwrap();
+
+    assert!(!db.compare_and_swap(b"lock", read.as_deref(), None).await.unwrap());
+
+    assert_eq!(db.get(b"lock").unwrap().unwrap(), "node-2");
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn compare_and_swap_to_none_deletes_the_key_also_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_single_node(dir.path()).await.unwrap();
+    db.put(b"lock", b"node-1").await.unwrap();
+
+    assert!(db.compare_and_swap(b"lock", Some(b"node-1"), None).await.unwrap());
+
+    assert_eq!(db.get(b"lock").unwrap(), None);
+    assert_eq!(db.get_linearizable(b"lock").await.unwrap(), None);
+    assert_eq!(db.len(), 0);
+    db.close().await.unwrap();
+
+    let db = open_single_node(dir.path()).await.unwrap();
+    assert_eq!(db.get(b"lock").unwrap(), None);
+    assert!(db.put_if_absent(b"lock", b"node-2").await.unwrap());
+    db.close().await.unwrap();
+}
+
+/// An empty value is a value, not a missing key.
+#[tokio::test]
+async fn compare_and_swap_none_and_empty_value_are_different() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_single_node(dir.path()).await.unwrap();
+
+    assert!(db.compare_and_swap(b"k", None, Some(b"")).await.unwrap());
+    assert_eq!(db.get(b"k").unwrap().unwrap(), "");
+    assert!(!db.compare_and_swap(b"k", None, None).await.unwrap());
+    assert!(db.compare_and_swap(b"k", Some(b""), None).await.unwrap());
+
+    assert!(!db.compare_and_swap(b"k", Some(b""), None).await.unwrap());
+    assert!(db.compare_and_swap(b"k", None, None).await.unwrap());
+    assert_eq!(db.len(), 0);
     db.close().await.unwrap();
 }
 
@@ -117,7 +168,6 @@ async fn invalid_writes_are_rejected_and_the_node_keeps_working() {
     let db = open_single_node(dir.path()).await.unwrap();
     let long = [b'k'; 512];
     let big = vec![0u8; 1024 * 1024 + 1];
-    let none = None::<&[u8]>;
     let insert = |key: &[u8], value: &[u8]| BatchOp::Insert {
         key: key.to_vec().into(),
         value: value.to_vec().into(),
@@ -159,18 +209,28 @@ async fn invalid_writes_are_rejected_and_the_node_keeps_working() {
         ),
         (
             "cas",
-            db.compare_and_swap(b"", none, b"v").await.map(drop),
+            db.compare_and_swap(b"", None, Some(b"v")).await.map(drop),
             "empty",
         ),
         (
             "cas",
-            db.compare_and_swap(long, none, b"v").await.map(drop),
+            db.compare_and_swap(long, None, Some(b"v")).await.map(drop),
             "key",
         ),
         (
             "cas",
-            db.compare_and_swap(b"k", none, &big).await.map(drop),
+            db.compare_and_swap(b"k", None, Some(&big)).await.map(drop),
             "value",
+        ),
+        (
+            "cas delete",
+            db.compare_and_swap(b"", None, None).await.map(drop),
+            "empty",
+        ),
+        (
+            "cas delete",
+            db.compare_and_swap(long, None, None).await.map(drop),
+            "key",
         ),
         ("delete", db.delete(b"").await, "empty"),
         ("delete", db.delete(long).await, "key"),
@@ -202,6 +262,7 @@ async fn delete_works_for_keys_over_a_lowered_limit() {
     let db = open_single_node(dir.path()).await.unwrap();
     db.put(b"long-key", b"v").await.unwrap();
     db.put(b"long-key-2", b"v").await.unwrap();
+    db.put(b"long-key-3", b"v").await.unwrap();
     db.close().await.unwrap();
 
     let db = open_single_node_with(dir.path(), "max_key_bytes = 4").await.unwrap();
@@ -212,8 +273,10 @@ async fn delete_works_for_keys_over_a_lowered_limit() {
     }])
     .await
     .unwrap();
+    assert!(db.compare_and_swap(b"long-key-3", Some(b"v"), None).await.unwrap());
     assert_eq!(db.get(b"long-key").unwrap(), None);
     assert_eq!(db.get(b"long-key-2").unwrap(), None);
+    assert_eq!(db.get(b"long-key-3").unwrap(), None);
     db.close().await.unwrap();
 }
 
