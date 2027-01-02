@@ -7,7 +7,6 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -26,6 +25,7 @@ use heed::Database;
 use heed::EnvOpenOptions;
 use heed::RoTxn;
 use heed::types::Bytes as LmdbBytes;
+use parking_lot::RwLock;
 use tracing::error;
 use tracing::info;
 

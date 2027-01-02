@@ -1,7 +1,6 @@
 //! Applies log entries. They go to the [`WriteBuffer`]; `LmdbWriter` saves them to LMDB later.
 
 use std::io;
-use std::sync::RwLockWriteGuard;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
@@ -10,6 +9,7 @@ use d_engine::ApplyResult;
 use d_engine::BatchOp;
 use d_engine::Command;
 use d_engine::common::LogId;
+use parking_lot::RwLockWriteGuard;
 use tracing::warn;
 
 use crate::config::LMDB_MAX_KEY_BYTES;
@@ -21,6 +21,7 @@ use crate::state_machine::write_buffer::WriteBuffer;
 use crate::state_machine::writer::unfinished_save;
 
 impl LmdbStateMachine {
+    /// Does the work of `StateMachine::apply_chunk`, which d-engine calls with committed entries.
     pub(super) fn apply(
         &self,
         chunk: &[ApplyEntry],

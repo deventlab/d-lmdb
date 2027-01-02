@@ -500,6 +500,7 @@ dependencies = [
  "config",
  "d-engine",
  "heed",
+ "parking_lot",
  "prost",
  "serde",
  "tempfile",

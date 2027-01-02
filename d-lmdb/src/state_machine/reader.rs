@@ -4,10 +4,6 @@ use std::collections::VecDeque;
 use std::io;
 use std::ops::Bound;
 use std::sync::Arc;
-use std::sync::PoisonError;
-use std::sync::RwLock;
-use std::sync::RwLockReadGuard;
-use std::sync::RwLockWriteGuard;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -18,6 +14,9 @@ use heed::Env;
 use heed::MdbError;
 use heed::RoTxn;
 use heed::types::Bytes as LmdbBytes;
+use parking_lot::RwLock;
+use parking_lot::RwLockReadGuard;
+use parking_lot::RwLockWriteGuard;
 
 use crate::state_machine::META_LAST_APPLIED_INDEX;
 use crate::state_machine::lmdb_err;
@@ -33,6 +32,7 @@ pub(crate) struct LmdbReader {
     pub(super) env: Env,
     pub(super) kv_db: Database<LmdbBytes, LmdbBytes>,
     pub(super) meta_db: Database<heed::types::Str, LmdbBytes>,
+    /// Not the lock of `std`: with many reads, a write waited much longer for it.
     pub(super) buffer: Arc<RwLock<WriteBuffer>>,
     /// Lets `get` skip the lock when everything is in LMDB. Changed only under the `buffer` lock.
     pub(super) has_buffered: Arc<AtomicBool>,
@@ -40,11 +40,11 @@ pub(crate) struct LmdbReader {
 
 impl LmdbReader {
     pub(super) fn buffer(&self) -> RwLockReadGuard<'_, WriteBuffer> {
-        self.buffer.read().unwrap_or_else(PoisonError::into_inner)
+        self.buffer.read()
     }
 
     pub(super) fn buffer_mut(&self) -> RwLockWriteGuard<'_, WriteBuffer> {
-        self.buffer.write().unwrap_or_else(PoisonError::into_inner)
+        self.buffer.write()
     }
 
     /// Both parts of the data at one moment. The transaction must start under the lock: a write
