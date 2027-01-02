@@ -1,4 +1,4 @@
-//! Three nodes under constant writes while something breaks them.
+//! Three nodes get writes while something breaks them.
 //!
 //! No acknowledged write may be lost, and all nodes must end with the same data.
 //!

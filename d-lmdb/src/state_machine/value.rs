@@ -16,6 +16,13 @@
 //!
 //! All nodes use it to decide whether a key has expired, so they get the same result. It is
 //! removed before the value is stored.
+//!
+//! # Delete
+//!
+//! A compare-and-swap in the Raft log must have a new value. This one means "delete the key". It is
+//! not stored:
+//!
+//!   [0x02][written_at: u64 big-endian][0x03]
 
 #[cfg(test)]
 #[path = "value_test.rs"]
@@ -24,6 +31,7 @@ mod value_test;
 const TAG_RAW: u8 = 0x00;
 const TAG_TTL: u8 = 0x01;
 const TAG_WRITE_TIME: u8 = 0x02;
+const TAG_DELETE: u8 = 0x03;
 
 const TTL_HEADER_LEN: usize = 1 + 8; // tag + u64 expires_at
 const WRITE_TIME_HEADER_LEN: usize = 1 + 8; // tag + u64 written_at
@@ -78,6 +86,16 @@ impl<'a> Value<'a> {
             }
             _ => (None, logged),
         }
+    }
+
+    /// The new value of a compare-and-swap that deletes the key.
+    pub(crate) fn encode_delete(written_at: u64) -> Vec<u8> {
+        Self::add_write_time(&[TAG_DELETE], written_at)
+    }
+
+    /// Whether a value from the Raft log was made by [`Self::encode_delete`].
+    pub(crate) fn is_delete(logged: &[u8]) -> bool {
+        matches!(Self::split_write_time(logged), (Some(_), [TAG_DELETE]))
     }
 
     /// Decode stored bytes back into an Envelope.

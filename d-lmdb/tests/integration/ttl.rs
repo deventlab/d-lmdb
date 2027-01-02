@@ -100,8 +100,8 @@ async fn test_compare_and_swap_live_ttl_key_with_its_value_succeeds() {
     let (_dir, db) = open_node().await;
     db.put_with_ttl("a", "1", 60).await.unwrap();
 
-    assert!(!db.compare_and_swap("a", Some("other"), "2").await.unwrap());
-    assert!(db.compare_and_swap("a", Some("1"), "2").await.unwrap());
+    assert!(!db.compare_and_swap("a", Some(b"other"), Some(b"2")).await.unwrap());
+    assert!(db.compare_and_swap("a", Some(b"1"), Some(b"2")).await.unwrap());
 
     assert_eq!(db.get("a").unwrap(), Some(Bytes::from("2")));
     db.close().await.unwrap();
@@ -112,9 +112,32 @@ async fn test_compare_and_swap_expired_key_with_its_old_value_refused() {
     let (_dir, db) = open_node().await;
     db.put_with_ttl("a", "1", 0).await.unwrap();
 
-    assert!(!db.compare_and_swap("a", Some("1"), "2").await.unwrap());
+    assert!(!db.compare_and_swap("a", Some(b"1"), Some(b"2")).await.unwrap());
 
     assert_eq!(db.get("a").unwrap(), None);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_compare_and_swap_to_none_live_ttl_key_with_its_value_deletes_it() {
+    let (_dir, db) = open_node().await;
+    db.put_with_ttl("a", "1", 60).await.unwrap();
+
+    assert!(!db.compare_and_swap("a", Some(b"other"), None).await.unwrap());
+    assert!(db.compare_and_swap("a", Some(b"1"), None).await.unwrap());
+
+    assert_eq!(db.get("a").unwrap(), None);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_compare_and_swap_to_none_expired_key_counts_as_absent() {
+    let (_dir, db) = open_node().await;
+    db.put_with_ttl("a", "1", 0).await.unwrap();
+    db.put_with_ttl("b", "1", 0).await.unwrap();
+
+    assert!(!db.compare_and_swap("a", Some(b"1"), None).await.unwrap());
+    assert!(db.compare_and_swap("b", None, None).await.unwrap());
     db.close().await.unwrap();
 }
 
