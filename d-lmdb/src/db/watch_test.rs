@@ -31,6 +31,16 @@ fn test_decode_event_put_strips_all_headers() {
     }
 }
 
+/// d-engine reports every successful compare-and-swap as a `Put`.
+#[test]
+fn test_decode_event_swap_that_deletes_becomes_delete() {
+    let logged = Value::encode_delete(1);
+    let decoded = decode_event(event(WatchEventType::Put, logged)).unwrap();
+    assert_eq!(decoded.event_type, WatchEventType::Delete);
+    assert!(decoded.value.is_empty());
+    assert_eq!((decoded.key, decoded.revision), (Bytes::from("k"), 7));
+}
+
 /// These carry no value, so there is no header; decoding them would fail.
 #[test]
 fn test_decode_event_without_value_passes_through() {

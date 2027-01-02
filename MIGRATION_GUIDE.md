@@ -10,6 +10,8 @@ v0.2.0 and v0.3.0 nodes cannot run in the same cluster: v0.2.0 does not understa
 4. Stop all nodes.
 5. Upgrade all nodes with their new config files, then start them.
 
+`compare_and_swap` now takes `Option<&[u8]>` for both values. Write `Some(b"new")` instead of `b"new"`, and `Some(b"old")` instead of `Some("old")`. After all nodes run v0.3.0, you can use `None` as the new value to delete the key.
+
 Do not go back to v0.2.0 with the same data: it starts without an error, but values can be lost. From v0.3.0 on, d-lmdb does not open data in a format newer than it supports. If you see this error, use a newer d-lmdb version.
 
 If you use TTL, keep the clocks of all nodes in sync, for example with NTP.

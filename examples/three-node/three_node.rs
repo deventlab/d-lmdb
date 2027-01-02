@@ -91,7 +91,10 @@ async fn main() -> anyhow::Result<()> {
             .map(|n| (n + 1).to_string())
             .unwrap_or_else(|| "1".to_string());
 
-        match db.compare_and_swap(b"counter:views", current.as_deref(), next.as_bytes()).await {
+        match db
+            .compare_and_swap(b"counter:views", current.as_deref(), Some(next.as_bytes()))
+            .await
+        {
             Ok(success) => {
                 if success {
                     println!("counter:views = {next}");

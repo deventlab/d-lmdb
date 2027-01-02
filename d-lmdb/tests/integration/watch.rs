@@ -109,10 +109,29 @@ async fn test_watch_swap_delivers_event_only_when_applied() {
 
     assert!(db.put_if_absent("k", "1").await.unwrap());
     assert!(!db.put_if_absent("k", "refused").await.unwrap());
-    assert!(!db.compare_and_swap("k", Some("wrong"), "refused").await.unwrap());
-    assert!(db.compare_and_swap("k", Some("1"), "2").await.unwrap());
+    assert!(!db.compare_and_swap("k", Some(b"wrong"), Some(b"refused")).await.unwrap());
+    assert!(db.compare_and_swap("k", Some(b"1"), Some(b"2")).await.unwrap());
 
     assert_eq!(next(&mut watcher).await, change(Put, "k", "1"));
+    assert_eq!(next(&mut watcher).await, change(Put, "k", "2"));
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_watch_swap_to_none_delivers_delete_only_when_applied() {
+    let (_dir, db) = open_node("").await;
+    let mut watcher = db.watch("k").unwrap();
+
+    db.put("k", "1").await.unwrap();
+    assert!(!db.compare_and_swap("k", Some(b"wrong"), None).await.unwrap());
+    assert!(db.compare_and_swap("k", Some(b"1"), None).await.unwrap());
+    // The key does not exist now. Like `delete`, this is an event too.
+    assert!(db.compare_and_swap("k", None, None).await.unwrap());
+    db.put("k", "2").await.unwrap();
+
+    assert_eq!(next(&mut watcher).await, change(Put, "k", "1"));
+    assert_eq!(next(&mut watcher).await, change(Delete, "k", ""));
+    assert_eq!(next(&mut watcher).await, change(Delete, "k", ""));
     assert_eq!(next(&mut watcher).await, change(Put, "k", "2"));
     db.close().await.unwrap();
 }
