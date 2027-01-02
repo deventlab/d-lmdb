@@ -3,7 +3,7 @@
 set -eu
 
 export D_LMDB_TEST_DISK=/mnt/power-loss
-export CARGO_TARGET_DIR=/cache/target CARGO_HOME=/cache/cargo
+export CARGO_HOME=/cache/cargo
 here=$(dirname "$0")
 test=power_loss::test_acked_writes_power_lost_on_all_nodes_survive
 run_test() {

@@ -37,6 +37,8 @@ DOCKER_REMOTE_TAG ?= deventlab/d-lmdb:latest
 COMPOSE_TAG ?= d-lmdb-server:compose
 
 POWER_LOSS_DIR := d-lmdb/tests/robustness/power_loss
+# Every checkout is mounted at /src. Without its own build directory, one could run another's program.
+POWER_LOSS_CHECKOUT_ID = $(shell echo "$(CURDIR)" | cksum | cut -d" " -f1)
 
 RED := \033[0;31m
 GREEN := \033[0;32m
@@ -165,6 +167,7 @@ test: check install-tools docker-cve-check
 power-loss-test:
 	@docker build -q -t d-lmdb-power-loss $(POWER_LOSS_DIR)
 	@docker run --rm --init --privileged -w /src -v "$(CURDIR)":/src:ro -v d-lmdb-power-loss:/cache \
+		-e CARGO_TARGET_DIR=/cache/target-$(POWER_LOSS_CHECKOUT_ID) \
 		-e TINI_KILL_PROCESS_GROUP=1 -e NO_SYNC -e D_LMDB_CRASH_ROUNDS d-lmdb-power-loss $(POWER_LOSS_DIR)/run.sh
 
 # ============================================================================

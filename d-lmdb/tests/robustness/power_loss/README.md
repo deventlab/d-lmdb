@@ -6,7 +6,7 @@ Three d-lmdb nodes lose power again and again while clients write. Afterwards, e
 make power-loss-test
 ```
 
-It needs Docker and runs a privileged container, because it creates a virtual disk. The Linux kernel must support device mapper. The first run also compiles d-lmdb.
+It needs Docker and runs a privileged container, because it creates a virtual disk. The Linux kernel must support device mapper. The first run also compiles d-lmdb. The build stays in a Docker volume; `docker volume rm d-lmdb-power-loss` deletes it.
 
 ## How it works
 
