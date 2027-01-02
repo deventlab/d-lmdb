@@ -41,14 +41,16 @@ d-lmdb is a key-value store that keeps a copy of your data on every node. It use
 - [`d-lmdb-server/`](./d-lmdb-server) — the HTTP server binary + Docker image
 - [`compose/`](./compose) — 3-node HA cluster reference (HAProxy + smoke test)
 - [`examples/`](./examples) — runnable single-node / three-node examples using the library directly
+- [`power-loss-test/`](./power-loss-test) — cuts the power of three nodes while clients write
 
 ## Project Status
 
 **Beta.** Ready to try in your project. The API can still change before 1.0.
 
 - **Tested here:** nodes killed again and again with `kill -9` while clients write, a full Raft log, restarts and snapshots.
+- **Simulated here:** all nodes lose power at once while clients write, see [`power-loss-test/`](./power-loss-test). It does not cover faulty disks.
 - **Tested in d-engine, with its own storage:** network partitions, frozen nodes and power loss. See its [guarantees](https://github.com/DEventLab/d-engine/blob/main/GUARANTEES.md).
-- **Not tested yet with d-lmdb itself:** power loss, network partitions and frozen nodes.
+- **Not tested yet with d-lmdb itself:** network partitions and frozen nodes.
 
 Test it with your own workload before you store important data. Issues, discussions, and PRs are welcome.
 

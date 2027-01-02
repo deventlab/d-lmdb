@@ -50,6 +50,8 @@ pub const DEFAULT_LOG_MB: usize = 1024;
 /// The name of the test function that calls `run_node`.
 pub const NODE_TEST: &str = "cluster_node_process";
 const NODE_CONFIG_ENV: &str = "D_LMDB_TEST_NODE_CONFIG";
+/// Where `power-loss-test/disk.sh` has mounted its virtual disk. Node data goes there if it is set.
+const DISK_ENV: &str = "D_LMDB_TEST_DISK";
 
 /// Start of the keys that `Cluster::write_burst` writes.
 const BURST_PREFIX: &str = "/burst/";
@@ -320,7 +322,7 @@ impl Cluster {
              retained_log_entries = 10\n",
             self.ports.nodes[node],
             members.join(", "),
-            self.path(format!("data-{id}")),
+            self.data_dir(node),
             self.snapshot_every,
         );
         std::fs::write(self.path(format!("node-{id}.toml")), config).unwrap();
@@ -331,6 +333,17 @@ impl Cluster {
         name: String,
     ) -> PathBuf {
         self.root.as_ref().unwrap().path().join(name)
+    }
+
+    fn data_dir(
+        &self,
+        node: usize,
+    ) -> PathBuf {
+        let name = format!("data-{}", node + 1);
+        match std::env::var_os(DISK_ENV) {
+            Some(disk) => PathBuf::from(disk).join(name),
+            None => self.path(name),
+        }
     }
 
     /// Starts the process and returns at once; the node may need time to join.
@@ -357,14 +370,36 @@ impl Cluster {
         }
         child.kill().unwrap();
         assert_eq!(child.wait().unwrap().signal(), Some(9));
+        self.count_kill(node);
+    }
 
+    fn count_kill(
+        &self,
+        node: usize,
+    ) {
         let mut kills = self.kills.lock().unwrap();
         kills.total += 1;
-        let snapshots = self.path(format!("data-{}/snapshots", node + 1));
+        let snapshots = self.data_dir(node).join("snapshots");
         let unfinished = std::fs::read_dir(snapshots).is_ok_and(|mut dir| {
             dir.any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".d-engine-tmp-"))
         });
         kills.during_snapshot += usize::from(unfinished);
+    }
+
+    /// Cuts the disk of all nodes while they write, then kills them. What was only in memory is gone.
+    pub fn lose_power(&self) {
+        // Otherwise the next start would hide that a node had stopped.
+        (0..NODES).for_each(|node| self.assert_not_stopped(node));
+        power_loss_disk("cut");
+        for slot in &self.slots {
+            let process = slot.write().unwrap().take().expect("node is running");
+            let mut child = process.child.lock().unwrap();
+            // A node may already have stopped because its disk failed.
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        power_loss_disk("restore");
+        (0..NODES).for_each(|node| self.count_kill(node));
     }
 
     fn request(
@@ -617,6 +652,12 @@ impl Drop for Cluster {
             }
         }
     }
+}
+
+fn power_loss_disk(command: &str) {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../power-loss-test/disk.sh");
+    let status = Command::new(script).arg(command).status().expect("run disk.sh");
+    assert!(status.success(), "disk.sh {command}: {status}");
 }
 
 /// Polls until `check` returns a value; not doing so within `DEADLINE` fails the test.
